@@ -74,8 +74,13 @@ class CarInterface(CarInterfaceBase):
       if 0x25D in fingerprint[0]:  # KLR_01
         ret.flags |= VolkswagenFlags.STOCK_KLR_PRESENT.value
 
-      if all(msg in fingerprint[1] for msg in (0x462, 0x463, 0x464)):  # PSD_04, PSD_05, PSD_06
+      # Predictive route data (speed limits / curvature from the car's own map). Gateway-integrated cars
+      # carry it on bus 1; camera-integrated MQB Evo Gen 2 cars put the same messages on bus 0.
+      psd_msgs = (0x462, 0x463, 0x464)  # PSD_04, PSD_05, PSD_06
+      if all(msg in fingerprint[1] for msg in psd_msgs):
         ret.flags |= VolkswagenFlags.STOCK_PSD_PRESENT.value
+      elif all(msg in fingerprint[0] for msg in psd_msgs):
+        ret.flags |= VolkswagenFlags.STOCK_PSD_PRESENT.value | VolkswagenFlags.STOCK_PSD_ON_PT.value
 
       if 0x464 in fingerprint[0]:  # PSD_06 on bus 0, used additionally for mph detection as long as no native stable speed limit unit flag is found
         ret.flags |= VolkswagenFlags.STOCK_PSD_06_PRESENT.value

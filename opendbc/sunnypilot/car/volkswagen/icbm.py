@@ -13,6 +13,17 @@ from opendbc.sunnypilot.car.intelligent_cruise_button_management_interface_base 
 
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 
+# The generic ICBM floor is 30 km/h. MQB Evo Gen 2 ACC accepts set speeds down to 20 km/h (a Tiguan Mk3 sets 20 by
+# itself when engaged from standstill), which lets curve and speed-limit logic act in tight city corners.
+ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2 = 20
+
+
+def minimum_set_speed_kph(CP) -> int | None:
+  """Lowest set speed ICBM may request on this platform, or None for the generic floor."""
+  if CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+    return ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2
+  return None
+
 
 class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManagementInterfaceBase):
   def __init__(self, CP, CP_SP):
@@ -43,5 +54,5 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
         self.last_button_frame = self.frame
         # tell carstate this frame is ours so its echo is not parsed as a driver set/resume press
         CS.own_button_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
-    
+
     return can_sends

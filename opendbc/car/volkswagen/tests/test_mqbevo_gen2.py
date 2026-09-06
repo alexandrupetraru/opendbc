@@ -22,7 +22,8 @@ from opendbc.car.volkswagen.interface import CarInterface
 from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum
 from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation,
                                            ICBM_OWN_BUTTON_ECHO_FRAMES)
-from opendbc.sunnypilot.car.volkswagen.icbm import IntelligentCruiseButtonManagementInterface
+from opendbc.sunnypilot.car.volkswagen.icbm import (IntelligentCruiseButtonManagementInterface, minimum_set_speed_kph,
+                                                     ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
@@ -391,6 +392,56 @@ class TestHcaStatusWatchdog(unittest.TestCase):
       self.CS.frame = f
       tripped = self.CS.update_hca_status_watchdog("ACTIVE")
     assert not tripped
+
+
+class TestPredictiveRouteDataBus(unittest.TestCase):
+  """PSD_04/05/06 are read from whichever bus the car puts them on, and only when they are present."""
+  PSD = (0x462, 0x463, 0x464)
+
+  def _seen(self, fingerprint):
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, fingerprint)
+    CS = CarState(CP, CP_SP, CP_IC)
+    hca_ok = next(iter(CS.CCP.hca_status_values))
+    presets = {"QFK_01": {"LatCon_HCA_Status": hca_ok}, "Motor_51": {"TSK_Status": 2}, "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}}
+    seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+    CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+    return CP, seen
+
+  def test_camera_harness_reads_psd_from_bus_0(self):
+    fp = gen_empty_fingerprint()
+    fp[0].update({a: 8 for a in self.PSD})
+    CP, seen = self._seen(fp)
+    assert CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT and CP.flags & VolkswagenFlags.STOCK_PSD_ON_PT
+    assert {"PSD_04", "PSD_05", "PSD_06"} <= seen[Bus.pt]
+    assert not {"PSD_04", "PSD_05"} & seen[Bus.alt]
+
+  def test_gateway_harness_reads_psd_from_bus_1(self):
+    fp = gen_empty_fingerprint()
+    fp[1].update({a: 8 for a in self.PSD})
+    CP, seen = self._seen(fp)
+    assert CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT and not (CP.flags & VolkswagenFlags.STOCK_PSD_ON_PT)
+    assert {"PSD_04", "PSD_05", "PSD_06"} <= seen[Bus.alt]
+    assert not {"PSD_04", "PSD_05"} & seen[Bus.pt]
+
+  def test_partial_psd_is_not_enough(self):
+    fp = gen_empty_fingerprint()
+    fp[0][0x464] = 8  # PSD_06 alone (unit detection only)
+    CP, seen = self._seen(fp)
+    assert not (CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT) and CP.flags & VolkswagenFlags.STOCK_PSD_06_PRESENT
+    assert not {"PSD_04", "PSD_05"} & (seen[Bus.pt] | seen[Bus.alt])
+
+
+class TestIcbmMinimumSetSpeed(unittest.TestCase):
+  def test_gen2_platforms_allow_20_kph(self):
+    for platform in GEN2_PLATFORMS:
+      with self.subTest(platform=platform):
+        CP = SimpleNamespace(flags=platform.config.flags)
+        assert minimum_set_speed_kph(CP) == ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2 == 20
+
+  def test_other_platforms_keep_the_generic_floor(self):
+    for platform in (CAR.VOLKSWAGEN_GOLF_MK8, CAR.VOLKSWAGEN_ID3_MK2, CAR.VOLKSWAGEN_TIGUAN_MK2):
+      with self.subTest(platform=platform):
+        assert minimum_set_speed_kph(SimpleNamespace(flags=platform.config.flags)) is None
 
 if __name__ == "__main__":
   unittest.main()

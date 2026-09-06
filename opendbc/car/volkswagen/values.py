@@ -269,6 +269,7 @@ class VolkswagenFlags(IntFlag):
   STOCK_EA_PRESENT          = 2 ** 14
   STOCK_VZE_PRESENT         = 2 ** 15
   CLUSTER_NO_TA_LANES       = 2 ** 16
+  STOCK_PSD_ON_PT           = 2 ** 18  # PSD_04/05/06 arrive on the powertrain bus (camera-integrated cars)
 
   # Static flags
   PQ           = 2 ** 1

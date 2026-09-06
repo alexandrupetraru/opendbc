@@ -58,6 +58,12 @@ class CarControllerParams:
   AEB_HUD_STEP = 20                        # ACC_15 frequency 5Hz
   HCA_STATUS_WATCHDOG_WINDOW_FRAMES = round(5.0 / DT_CTRL)
   HCA_STATUS_WATCHDOG_ALLOWED_FLUCTUATIONS_PER_SECOND = 2.0
+  # An excursion out of ACTIVE only counts as a fluctuation when it is sustained, or follows the previous one
+  # closely. The MQB Evo Gen 2 EPS leaves ACTIVE for a single 10-20 ms frame once a second (right after a
+  # forwarded 1 Hz stock camera message) and resumes on the next frame; that is not the arbitration this
+  # watchdog exists for and must not raise a warning.
+  HCA_STATUS_WATCHDOG_MIN_EXCURSION_FRAMES = 5   # 50 ms
+  HCA_STATUS_WATCHDOG_RAPID_SPACING_FRAMES = 25  # excursions closer than 250 ms count regardless of duration
 
   # Documented lateral limits: 3.00 Nm max, rate of change 5.00 Nm/sec.
   # MQB vs PQ maximums are shared, but rate-of-change limited differently

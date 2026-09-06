@@ -347,5 +347,50 @@ class TestCarStateOwnButtonEcho(unittest.TestCase):
     assert (ButtonType.resumeCruise, True) in self._events(GRA_Tip_Wiederaufnahme=1)
 
 
+class TestHcaStatusWatchdog(unittest.TestCase):
+  """The 'Steering Fault May Be Imminent' watchdog must ignore the Gen 2 EPS heartbeat blip but keep catching real flapping."""
+
+  def setUp(self):
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    self.CS = CarState(CP, CP_SP, CP_IC)
+
+  def _tripped(self, pattern, seconds):
+    tripped = False
+    for f in range(int(seconds * 100)):
+      self.CS.frame = f
+      tripped |= self.CS.update_hca_status_watchdog(pattern(f))
+    return tripped
+
+  def test_logged_one_hz_heartbeat_blip_does_not_warn(self):
+    # drive logs: READY for 1 frame (route 2) or 2 frames (route 1) every 100 frames while steering, for minutes
+    for blip in (1, 2, 3):
+      with self.subTest(blip_frames=blip):
+        self.setUp()
+        assert not self._tripped(lambda f, b=blip: "READY" if f % 100 < b else "ACTIVE", 60)
+
+  def test_sustained_dropouts_warn(self):
+    # 100 ms out of ACTIVE three times a second is a real interruption of steering
+    assert self._tripped(lambda f: "READY" if f % 33 < 10 else "ACTIVE", 10)
+
+  def test_rapid_alternation_warns(self):
+    assert self._tripped(lambda f: "ACTIVE" if f % 2 == 0 else "READY", 5)
+    self.setUp()
+    assert self._tripped(lambda f: "PREEMPTED" if f % 20 == 0 else "ACTIVE", 10)   # 1-frame blips at 5 Hz
+
+  def test_single_long_dropout_does_not_warn(self):
+    assert not self._tripped(lambda f: "READY" if 300 <= f < 900 else "ACTIVE", 20)
+
+  def test_steady_states_do_not_warn(self):
+    assert not self._tripped(lambda f: "READY", 20)
+    self.setUp()
+    assert not self._tripped(lambda f: "ACTIVE", 20)
+
+  def test_warning_clears_when_flapping_stops(self):
+    assert self._tripped(lambda f: "ACTIVE" if f % 2 == 0 else "READY", 5)
+    for f in range(500, 1200):
+      self.CS.frame = f
+      tripped = self.CS.update_hca_status_watchdog("ACTIVE")
+    assert not tripped
+
 if __name__ == "__main__":
   unittest.main()

@@ -37,6 +37,8 @@ class CarState(CarStateBase, MadsCarState):
     self.hca_status_last = None
     self.hca_status_fluct_counter = 0
     self.hca_status_fluctuation_frames = deque()
+    self.hca_inactive_since = None        # frame at which the HCA status last left ACTIVE
+    self.hca_last_excursion_end = None    # frame at which it last returned to ACTIVE
     self.travel_assist_available = False
     # Frames left during which GRA_ACC_01 set/resume bits are treated as our own transmitted frame
     # echoing back through the parser (camera-integrated cars share the bus), not as driver input.
@@ -565,9 +567,20 @@ class CarState(CarStateBase, MadsCarState):
   def update_hca_status_watchdog(self, hca_status):
     # On MY2025+ vehicles the steering command path moves to Automotive Ethernet, where it cannot be intercepted here.
     # Detect the resulting fluctuating HCA status so a user-facing warning can be raised.
+    # Only excursions out of ACTIVE that are sustained, or that follow the previous one closely, count as a
+    # fluctuation: a single-frame drop to READY once a second is harmless and steering resumes immediately.
     current_frame = self.frame
-    if self.hca_status_last is not None and hca_status is not None and hca_status != self.hca_status_last:
-      self.hca_status_fluctuation_frames.append(current_frame)
+    if hca_status == "ACTIVE":
+      if self.hca_inactive_since is not None:
+        duration = current_frame - self.hca_inactive_since
+        rapid = (self.hca_last_excursion_end is not None and
+                 self.hca_inactive_since - self.hca_last_excursion_end < self.CCP.HCA_STATUS_WATCHDOG_RAPID_SPACING_FRAMES)
+        if duration >= self.CCP.HCA_STATUS_WATCHDOG_MIN_EXCURSION_FRAMES or rapid:
+          self.hca_status_fluctuation_frames.append(current_frame)
+        self.hca_last_excursion_end = current_frame
+        self.hca_inactive_since = None
+    elif hca_status is not None and self.hca_status_last == "ACTIVE":
+      self.hca_inactive_since = current_frame
     self.hca_status_last = hca_status
     while self.hca_status_fluctuation_frames and current_frame - self.hca_status_fluctuation_frames[0] >= self.CCP.HCA_STATUS_WATCHDOG_WINDOW_FRAMES:
       self.hca_status_fluctuation_frames.popleft()

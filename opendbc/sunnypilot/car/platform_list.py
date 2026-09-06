@@ -25,9 +25,28 @@ def _get_params_for_docs_sp(platform) -> tuple[CarParams, object]:
   return CP, CP_SP
 
 
+# Generic platform aliases offered in the vehicle selector for cars that are not (yet) fingerprinted or
+# listed individually. Each shares the platform of a representative, verified car. They live here (not in
+# CarDocs) so they do not appear in the supported-cars documentation, while car_list.json stays reproducible.
+GENERIC_PLATFORM_ALIASES: dict[str, dict[str, list[str] | str]] = {
+  "Volkswagen MEB Gen 1 2020-23": {"platform": "VOLKSWAGEN_ID3_MK1", "make": "Volkswagen", "brand": "volkswagen",
+                                   "model": "MEB Gen 1", "year": ["2020", "2021", "2022", "2023"],
+                                   "package": "Adaptive Cruise Control (ACC) & Lane Assist"},
+  "Volkswagen MEB Gen 2 2024-25": {"platform": "VOLKSWAGEN_ID3_MK2", "make": "Volkswagen", "brand": "volkswagen",
+                                   "model": "MEB Gen 2", "year": ["2024", "2025"],
+                                   "package": "Adaptive Cruise Control (ACC) & Lane Assist"},
+  "Volkswagen MQBevo Gen 1 2020-25": {"platform": "VOLKSWAGEN_GOLF_MK8", "make": "Volkswagen", "brand": "volkswagen",
+                                      "model": "MQBevo", "year": ["2020", "2021", "2022", "2023", "2024", "2025"],
+                                      "package": "Adaptive Cruise Control (ACC) & Lane Assist"},
+  "Volkswagen MQBevo Gen 2 2026": {"platform": "AUDI_A3_MK4", "make": "Volkswagen", "brand": "volkswagen",
+                                   "model": "MQBevo Gen 2", "year": ["2026"],
+                                   "package": "Adaptive Cruise Control (ACC) & Lane Assist"},
+}
+
+
 def get_car_list() -> dict[str, dict[str, list[str] | str]]:
   collected_footnote = get_all_footnotes()
-  sorted_list: dict[str, dict[str, list[str] | str]] = build_sorted_car_list(PLATFORMS, collected_footnote)
+  sorted_list: dict[str, dict[str, list[str] | str]] = build_sorted_car_list(PLATFORMS, collected_footnote, GENERIC_PLATFORM_ALIASES)
   return sorted_list
 
 
@@ -37,7 +56,7 @@ def _natural_sort_key(s):
   return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', normalized) if t]
 
 
-def build_sorted_car_list(platforms, footnotes) -> dict[str, dict[str, list[str] | str]]:
+def build_sorted_car_list(platforms, footnotes, extra_entries=None) -> dict[str, dict[str, list[str] | str]]:
   cars: dict[str, dict[str, list[str] | str]] = {}
   for model, platform in platforms.items():
     car_docs = platform.config.get_all_docs()
@@ -69,6 +88,10 @@ def build_sorted_car_list(platforms, footnotes) -> dict[str, dict[str, list[str]
         "year": _years if _years else [],
         "package": _package,
       }
+
+  for name, entry in (extra_entries or {}).items():
+    assert entry["platform"] in platforms, f"generic alias {name!r} points at unknown platform {entry['platform']!r}"
+    cars[name] = dict(entry)
 
   # Sort cars by make and model + year
   sorted_cars = sorted(cars.keys(), key=lambda car: _natural_sort_key(car))

@@ -8,7 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.volkswagen import pqcan, mqbcan, mebcan
-from opendbc.car.volkswagen.values import VolkswagenFlags
+from opendbc.car.volkswagen.values import VolkswagenFlags, ICBM_OWN_BUTTON_ECHO_FRAMES
 from opendbc.sunnypilot.car.intelligent_cruise_button_management_interface_base import IntelligentCruiseButtonManagementInterfaceBase
 
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
@@ -17,7 +17,14 @@ SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManagementInterfaceBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
-    self.CCS = pqcan if CP.flags & VolkswagenFlags.PQ else (mebcan if CP.flags & VolkswagenFlags.MEB else mqbcan)
+    # MQB_EVO is a distinct flag from MEB and is never OR'd into it; without it, Evo cars fall
+    # through to mqbcan. Matches the dispatch in carcontroller.py.
+    if CP.flags & VolkswagenFlags.PQ:
+      self.CCS = pqcan
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
+      self.CCS = mebcan
+    else:
+      self.CCS = mqbcan
 
   def update(self, CC_SP, CS, packer, frame, CAN) -> list[CanData]:
     can_sends = []
@@ -34,5 +41,7 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
       if (self.frame - self.last_button_frame) * DT_CTRL > 0.2:
         can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, up=up, down=down))
         self.last_button_frame = self.frame
+        # tell carstate this frame is ours so its echo is not parsed as a driver set/resume press
+        CS.own_button_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
     
     return can_sends

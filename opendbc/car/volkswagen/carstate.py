@@ -10,6 +10,8 @@ from opendbc.car.volkswagen.speed_limit_manager import SpeedLimitManager
 from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
 
 ButtonType = structs.CarState.ButtonEvent.Type
+# Buttons openpilot itself asserts in GRA_ACC_01 for Intelligent Cruise Button Management
+OWN_BUTTON_TYPES = (ButtonType.setCruise, ButtonType.resumeCruise)
 
 
 class CarState(CarStateBase, MadsCarState):
@@ -36,6 +38,9 @@ class CarState(CarStateBase, MadsCarState):
     self.hca_status_fluct_counter = 0
     self.hca_status_fluctuation_frames = deque()
     self.travel_assist_available = False
+    # Frames left during which GRA_ACC_01 set/resume bits are treated as our own transmitted frame
+    # echoing back through the parser (camera-integrated cars share the bus), not as driver input.
+    self.own_button_frames_left = 0
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -48,7 +53,17 @@ class CarState(CarStateBase, MadsCarState):
   def create_button_events(self, pt_cp, buttons):
     button_events = []
 
+    # ICBM transmits GRA_ACC_01 with GRA_Tip_Setzen / GRA_Tip_Wiederaufnahme asserted. On NetworkLocation.fwdCamera
+    # that frame is read straight back on the bus we parse, so for a few frames after each transmission ignore
+    # those two buttons entirely (state is not updated, so no fabricated press/release edges are produced).
+    # Every other button, including cancel, is processed normally.
+    own_buttons = OWN_BUTTON_TYPES if self.own_button_frames_left > 0 else ()
+    if self.own_button_frames_left > 0:
+      self.own_button_frames_left -= 1
+
     for button in buttons:
+      if button.event_type in own_buttons:
+        continue
       state = pt_cp.vl[button.can_addr][button.can_msg] in button.values
       if self.button_states[button.event_type] != state:
         event = structs.CarState.ButtonEvent()
@@ -302,7 +317,9 @@ class CarState(CarStateBase, MadsCarState):
     # VW Emergency Assist status tracking and mitigation
     self.eps_stock_values = pt_cp.vl["LH_EPS_03"]
     self.klr_stock_values = pt_cp.vl["KLR_01"] if self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT else {}
-    ret.carFaultedNonCritical = cam_cp.vl["EA_01"]["EA_Funktionsstatus"] in (3, 4, 5, 6) # emergency assist always present also if not coded
+    # EA_01 is only transmitted when the stock Emergency Assist is present (not on MQBevo Gen2 camera cars);
+    # reading it unconditionally auto-subscribes a message that never arrives and trips canError.
+    ret.carFaultedNonCritical = (cam_cp.vl["EA_01"]["EA_Funktionsstatus"] in (3, 4, 5, 6)) if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else False
 
     # Update gas, brakes, and gearshift.
     #ret.gasPressed   = pt_cp.vl["Motor_54"]["Accelerator_Pressure"] > 0 # MQBevo offset is not reliable (fluctuation or different statically in small range)
@@ -429,8 +446,13 @@ class CarState(CarStateBase, MadsCarState):
     self.left_blinker_active  = bool(pt_cp.vl["Blinkmodi_02"]["BM_links"])
     self.right_blinker_active = bool(pt_cp.vl["Blinkmodi_02"]["BM_rechts"])
     # turn signal cause (see door logic same schema ["Gateway_72"]["SMLS_01_alt"] is not neccessary -> SMLS_01 seems to always work)
-    ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(240, pt_cp.vl["SMLS_01"]["BH_Blinker_li"],
-                                                                            pt_cp.vl["SMLS_01"]["BH_Blinker_re"])
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+      # SMLS_01 is not transmitted on MQBevo Gen2; fall back to the BCM comfort-blink state
+      ret.leftBlinker = self.left_blinker_active
+      ret.rightBlinker = self.right_blinker_active
+    else:
+      ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(240, pt_cp.vl["SMLS_01"]["BH_Blinker_li"],
+                                                                              pt_cp.vl["SMLS_01"]["BH_Blinker_re"])
 
     # detect button configuration
     # for latched main cruise button (or no main button present), there is probably a physical cancel button
@@ -609,8 +631,9 @@ class CarState(CarStateBase, MadsCarState):
     pt_messages = [
       # frequency changes too much for the CANParser to figure out
       ("Blinkmodi_02", 1),  # From J519 BCM (sent at 1Hz when no lights active, 50Hz when active)
-      ("SMLS_01", 1),       # From Stalk Controls
     ]
+    if not (CP.flags & VolkswagenFlags.MQB_EVO_GEN2):
+      pt_messages.append(("SMLS_01", 1))  # From Stalk Controls (not present on MQBevo Gen2)
     if CP.networkLocation == NetworkLocation.fwdCamera:
       if not (CP.flags & VolkswagenFlags.DISABLE_RADAR):
         pt_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)

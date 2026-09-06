@@ -885,6 +885,11 @@ FW_VERSIONS = {
       b'\xf1\x872Q0907572T \xf1\x890383',
     ],
   },
+  CAR.VOLKSWAGEN_TIGUAN_MK3: {
+    # No firmware captured yet: the platform is matched by VIN (WMI + chassis code) once the radar
+    # firmware is in the database. Until then it is selected manually from the vehicle list.
+    (Ecu.fwdRadar, 0x757, None): [],
+  },
   CAR.VOLKSWAGEN_TOURAN_MK2: {
     (Ecu.engine, 0x7e0, None): [
       b'\xf1\x8704E906025BE\xf1\x890720',

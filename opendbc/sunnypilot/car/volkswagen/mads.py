@@ -9,7 +9,7 @@ from opendbc.car import structs
 
 from opendbc.sunnypilot.mads_base import MadsCarStateBase
 from opendbc.can.parser import CANParser
-from opendbc.car.volkswagen.values import GearShifter
+from opendbc.car.volkswagen.values import VolkswagenFlags, GearShifter
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -49,8 +49,10 @@ class MadsCarState(MadsCarStateBase):
     steering_enabled = hca_status == "ACTIVE" # assume mads is actively steering
     cruise_standby   = not ret.cruiseState.enabled
 
-    # driver assistance button
-    driver_assistance_button = bool(can_parser_pt.vl["SMLS_01"]["FAS_Taster"])
+    # driver assistance button. SMLS_01 is not transmitted on MQBevo Gen2: reading it would subscribe a message
+    # that never arrives and invalidate the whole CAN parser, so the button is simply unavailable there.
+    driver_assistance_button = (bool(can_parser_pt.vl["SMLS_01"]["FAS_Taster"])
+                                if not (self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2) else False)
     
     # set button to disable MADS if user cancels while cruise not enabled
     # or use driver assistance button

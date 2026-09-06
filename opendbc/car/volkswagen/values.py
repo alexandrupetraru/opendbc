@@ -274,6 +274,13 @@ class VolkswagenFlags(IntFlag):
   FORD_CAR     = 2 ** 17
 
 
+# Frames for which carstate ignores the set/resume bits after ICBM transmits a GRA_ACC_01 frame, so our
+# own frame echoing back on a shared bus (camera-integrated cars) is not mistaken for a driver press.
+# The stalk module retransmits at 33 Hz and ICBM sends at most every 20 frames, so 5 frames (50 ms)
+# comfortably covers the panda round trip without masking a real press of any normal duration.
+ICBM_OWN_BUTTON_ECHO_FRAMES = 5
+
+
 @dataclass
 class VolkswagenMLBPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'vw_mlb'})
@@ -573,6 +580,14 @@ class CAR(Platforms):
     VolkswagenCarSpecs(mass=1715, wheelbase=2.74),
     chassis_codes={"5N", "AD", "AX", "BW"},
     wmis={WMI.VOLKSWAGEN_EUROPE_SUV, WMI.VOLKSWAGEN_MEXICO_SUV},
+  )
+  VOLKSWAGEN_TIGUAN_MK3 = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Volkswagen Tiguan 2025-26")],
+    # 2.0 TSI 4MOTION DSG kerb mass; wheelbase from VW technical data for the third generation
+    VolkswagenCarSpecs(mass=1750, wheelbase=2.681),
+    chassis_codes={"CT"},
+    wmis={WMI.VOLKSWAGEN_EUROPE_SUV},
+    flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES,
   )
   VOLKSWAGEN_TOURAN_MK2 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Volkswagen Touran 2016-23")],

@@ -53,19 +53,26 @@ def create_lka_hud_control(packer, bus, ldw_stock_values, lat_active, steering_p
 
 
 def create_acc_buttons_control(packer, bus, gra_stock_values, cancel=False, resume=False, up=False, down=False):
-  values = {s: gra_stock_values[s] for s in [
-    "GRA_Hauptschalter",           # ACC button, on/off
-    "GRA_Typ_Hauptschalter",       # ACC main button type
-    "GRA_Codierung",               # ACC button configuration/coding
-    "GRA_Tip_Stufe_2",             # unknown related to stalk type
-    "GRA_ButtonTypeInfo",          # unknown related to stalk type
-  ]}
+  # Carry the stock frame's configuration/state signals through instead of naming a subset:
+  # naming a subset silently zeroes everything else the DBC defines (GRA_Limiter, GRA_Fehler,
+  # GRA_Typ468 - the stalk button-type coding the ACC uses to interpret the button bits -
+  # GRA_TravelAssist, and the MEB reserve bytes), which the ACC ECU consumes.
+  #
+  # The driver-input button bits are a deliberate exception and are always cleared below: we
+  # must never echo a press the driver made back to the ACC, or it would be actioned twice
+  # (openpilot transmits GRA_ACC_01 on bus 0 alongside the stock stalk on camera-integrated
+  # cars). openpilot asserts only Setzen / Wiederaufnahme / Abbrechen.
+  values = {s: v for s, v in gra_stock_values.items() if s not in ("CHECKSUM", "COUNTER")}
 
   values.update({
     "COUNTER": (gra_stock_values["COUNTER"] + 1) % 16,
     "GRA_Abbrechen": cancel,
     "GRA_Tip_Wiederaufnahme": resume or up,
     "GRA_Tip_Setzen": down,
+    # never echoed from the stock frame - driver input, actioned by the ACC on its own
+    "GRA_Tip_Hoch": 0,
+    "GRA_Tip_Runter": 0,
+    "GRA_Verstellung_Zeitluecke": 0,
   })
 
   return packer.make_can_msg("GRA_ACC_01", bus, values)

@@ -189,6 +189,49 @@ class TestGen2CarStateMessageHygiene(unittest.TestCase):
     assert pt.dbc.name_to_msg["SMLS_01"].address in pt.addresses
 
 
+class TestGen2StockLaneAssist(unittest.TestCase):
+  """The car's own Lane Assist from the stock camera's LDW_02 lamps, as logged on the Tiguan Mk3: both lit while on and
+  standing by (below ~60 km/h), green alone while active, yellow alone while it reacts to a line. Its request reaches
+  the EPS over Ethernet on Gen 2, so openpilot can only warn about it."""
+
+  @staticmethod
+  def _flags(platform, green, yellow):
+    CP, CP_SP, CP_IC = _gen2_car_params(platform)
+    CS = CarState(CP, CP_SP, CP_IC)
+    presets = {
+      "QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))},
+      "Motor_51": {"TSK_Status": 2},
+      "Motor_54": {"Engine_On": 1},
+      "Airbag_02": {"AB_Gurtschloss_FA": 3},
+      "LDW_02": {"LDW_Status_LED_gruen": green, "LDW_Status_LED_gelb": yellow},
+    }
+    seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+    _, _, ret_ic = CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+    assert "LDW_02" in seen[Bus.cam]
+    return ret_ic.stockLaneAssistActive, ret_ic.stockLaneAssistIntervening
+
+  def test_lamps(self):
+    cases = {(0, 0): (False, False), (1, 1): (False, False), (1, 0): (True, False), (0, 1): (True, True)}
+    for platform in GEN2_PLATFORMS:
+      for (green, yellow), expected in cases.items():
+        with self.subTest(platform=platform, green=green, yellow=yellow):
+          assert self._flags(platform, green, yellow) == expected
+
+  def test_gen2_only(self):
+    """Before Gen 2 the stock request goes over CAN, where the harness stops it: no warning there."""
+    others = [p for p in CAR if p.config.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO)
+              and not p.config.flags & VolkswagenFlags.MQB_EVO_GEN2]
+    assert others
+    for platform in others[:3]:
+      with self.subTest(platform=platform):
+        CP, CP_SP, CP_IC = _gen2_car_params(platform)
+        CS = CarState(CP, CP_SP, CP_IC)
+        presets = {"LDW_02": {"LDW_Status_LED_gruen": 0, "LDW_Status_LED_gelb": 1}}
+        seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+        _, _, ret_ic = CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+        assert not ret_ic.stockLaneAssistActive and not ret_ic.stockLaneAssistIntervening
+
+
 class TestGraAccButtonFrame(unittest.TestCase):
   """Content of the GRA_ACC_01 frame openpilot transmits. Panda safety inspects bits 13, 16 and 19 only."""
 

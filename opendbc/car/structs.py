@@ -173,6 +173,9 @@ class CarStateIC:
   cruiseSpeedLimit: float = auto_field()
   cruiseSpeedLimitPredicative: float = auto_field()
   cruiseSpeedLimitPredicativeType: int = auto_field()
+  # the car's own Lane Assist: active (it may steer), and steering now (reacting to a line)
+  stockLaneAssistActive: bool = auto_field()
+  stockLaneAssistIntervening: bool = auto_field()
 
   @auto_dataclass
   class BatteryDetails:

@@ -356,6 +356,16 @@ class CarState(CarStateBase, MadsCarState):
     # and capture it for forwarding to the blind spot radar controller
     self.ldw_stock_values = cam_cp.vl["LDW_02"]
 
+    # The car's own Lane Assist, from the stock camera's LDW_02 lamps: green alone while it is active (above ~60 km/h on
+    # the Tiguan Mk3), yellow alone while it reacts to a line, both lit while it is on and standing by. On Gen 2 its
+    # steering request reaches the EPS over Ethernet, which the harness cannot block, and the EPS follows it over
+    # openpilot's while still reporting openpilot's HCA as active (docs/MQBEVO_GEN2_TIGUAN.md)
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+      ldw_green = bool(self.ldw_stock_values["LDW_Status_LED_gruen"])
+      ldw_yellow = bool(self.ldw_stock_values["LDW_Status_LED_gelb"])
+      ret_ic.stockLaneAssistActive = ldw_green != ldw_yellow
+      ret_ic.stockLaneAssistIntervening = ldw_yellow and not ldw_green
+
     ret.stockFcw = bool(ext_cp.vl["AWV_03"]["FCW_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False # currently most plausible candidate
     ret.stockAeb = bool(ext_cp.vl["AWV_03"]["AEB_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False
 

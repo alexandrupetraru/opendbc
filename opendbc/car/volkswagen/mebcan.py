@@ -137,6 +137,8 @@ def create_acc_buttons_control(packer, bus, gra_stock_values, cancel=False, resu
     "GRA_Tip_Runter": coarse_down,
     "GRA_Verstellung_Zeitluecke": 0,
   })
+  if (coarse_up or coarse_down) and "GRA_Tip_Stufe_2" in values:
+    values["GRA_Tip_Stufe_2"] = 0  # our own tap is a first-stage tap, whatever the driver's hand is doing
 
   return packer.make_can_msg("GRA_ACC_01", bus, values)
 

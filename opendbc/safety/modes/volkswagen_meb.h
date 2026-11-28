@@ -414,9 +414,10 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
   // FORCE CANCEL: ensuring that only the cancel button press is sent when controls are off.
   // This avoids unintended engagements while still allowing resume spam
   if ((msg->addr == MSG_GRA_ACC_01) && !controls_allowed) {
-    // disallow set and resume (bits 16 and 19) and the rocker up / down (bits 17 and 18, which sunnypilot ICBM's
-    // 10 km/h steps send on MEB / MQB Evo): only cancel while controls are off
-    if ((msg->data[2] & 0xFU) != 0U) {
+    // disallow set and resume (bits 16 and 19), the rocker up / down (bits 17 and 18, which sunnypilot ICBM's
+    // 10 km/h steps send on MEB / MQB Evo) and the distance button (bits 20 and 21, never sent by openpilot):
+    // only cancel while controls are off
+    if ((msg->data[2] & 0x3FU) != 0U) {
       tx = false;
     }
   }

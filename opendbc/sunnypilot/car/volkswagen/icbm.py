@@ -37,9 +37,13 @@ def minimum_set_speed_kph(CP) -> int | None:
 COARSE_STEP_KPH = 10
 COARSE_UP_MARGIN_KPH = 20  # room an up step needs above the set speed: two steps still land at or under the target
 COARSE_SETTLE_S = 0.6      # s for the car to show a step before it counts as not shown
+COARSE_DOWN_WAIT_S = 0.3   # s a down step is waited for before 1 km/h presses down carry on (a late one lands lower)
 COARSE_QUIET_S = 1.0       # after a step that did not show: no press at all for this long, in case it lands late
 COARSE_RETRY_S = 10.       # ... and no fast step for this long
 COARSE_MAX_UNSHOWN = 2     # this many steps that never showed in a drive turns fast steps off until the next drive
+COARSE_WATCH_S = 1.0       # after an up step showed: no press, and the set speed must not move again (a second answer)
+COARSE_WATCH_MIN_KPH = 5   # ... after a step of at least this; a car answering a tap by 1 km/h needs no watch
+COARSE_TARGET_STABLE_FRAMES = 10  # an up step only toward a target that has held this long (never a stale one)
 
 
 def coarse_step_lands(cluster_kph: int, target_kph: int, up: bool, min_kph: int) -> bool:
@@ -62,11 +66,16 @@ def coarse_step_shown(before_kph: int, now_kph: int, up: bool) -> bool | None:
 class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManagementInterfaceBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
-    self.coarse_pending = None  # (set speed it was sent from, frame, up) until the car shows the step
+    self.coarse_pending = None  # [set speed it was sent from, frame, up, 1 km/h presses since] until the car shows it
     self.coarse_quiet_until = 0
     self.coarse_blocked_until = 0
     self.coarse_unshown = 0
     self.coarse_disabled = False  # for this drive
+    self.coarse_watch = None      # (set speed an up step landed on, until frame): it must not move again
+    self.coarse_late = None       # (set speed, until frame) after an up step that did not show: it must not land late
+    self.up_blocked_until = 0     # no up press at all until then (an up step may still land)
+    self.target_last = None
+    self.target_stable = 0
     self.min_set_speed = minimum_set_speed_kph(CP) or 30
     # MQB_EVO is a distinct flag from MEB and is never OR'd into it; without it, Evo cars fall
     # through to mqbcan. Matches the dispatch in carcontroller.py.
@@ -84,22 +93,38 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
 
   def _check_coarse_pending(self, cluster: int) -> bool:
     """Follows a sent step until the car shows it. True while presses must wait."""
-    before, sent, up = self.coarse_pending
-    shown = coarse_step_shown(before, cluster, up)
+    before, sent, up, fine = self.coarse_pending
+    # our own 1 km/h presses down since the step (allowed after COARSE_DOWN_WAIT_S) are not the step's answer; the
+    # last of them may still be on its way
+    expected = before - fine
+    shown = None if (fine and 0 <= cluster - expected <= 1) else coarse_step_shown(expected, cluster, up)
     if shown is not None:
       self.coarse_pending = None
       if not shown:
         self._disable_coarse(f"a step from {before} km/h moved the set speed to {cluster}")
+      elif up and cluster - expected >= COARSE_WATCH_MIN_KPH:
+        # a real step: a second, late answer to it could pass the target, so watch for one
+        self.coarse_watch = (cluster, self.frame + int(COARSE_WATCH_S / DT_CTRL))
       return False
     if (self.frame - sent) * DT_CTRL < COARSE_SETTLE_S:
-      return True
+      # a down step that lands late can only land lower: 1 km/h presses down wait only COARSE_DOWN_WAIT_S for it
+      return up or (self.frame - sent) * DT_CTRL < COARSE_DOWN_WAIT_S
     self.coarse_pending = None
     self.coarse_unshown += 1
-    self.coarse_quiet_until = self.frame + int(COARSE_QUIET_S / DT_CTRL)
     self.coarse_blocked_until = self.frame + int(COARSE_RETRY_S / DT_CTRL)
+    if up:
+      # it may still land: nothing up at all for a while, and if it does land, fast steps are off
+      self.up_blocked_until = self.coarse_blocked_until
+      self.coarse_late = (before, self.coarse_blocked_until)
+      self.coarse_quiet_until = self.frame + int(COARSE_QUIET_S / DT_CTRL)
+    # a down step that lands late can only land lower: 1 km/h presses down carry on
     if self.coarse_unshown >= COARSE_MAX_UNSHOWN:
       self._disable_coarse(f"{self.coarse_unshown} steps never showed in the set speed")
-    return True
+    return up
+
+  def _forget_steps(self) -> None:
+    self.coarse_pending = self.coarse_watch = self.coarse_late = None
+    self.coarse_quiet_until = self.up_blocked_until = 0
 
   def update(self, CC_SP, CS, packer, frame, CAN) -> list[CanData]:
     can_sends = []
@@ -111,29 +136,59 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
     up = send in (SendButtonState.increase, SendButtonState.increaseCoarse)
     down = send in (SendButtonState.decrease, SendButtonState.decreaseCoarse)
     coarse_allowed = send in (SendButtonState.increaseCoarse, SendButtonState.decreaseCoarse) and self.CCS is mebcan and \
-      not self.coarse_disabled and self.frame >= self.coarse_blocked_until
+      not self.coarse_disabled and self.frame >= self.coarse_blocked_until and self.coarse_pending is None
+
+    target = round(self.ICBM.vTarget) if coarse_allowed else None
+    self.target_stable = self.target_stable + 1 if (target is not None and target == self.target_last) else 0
+    self.target_last = target
 
     # the car's set speed is read only around fast steps: plain +1 / -1 presses are sent exactly as before
-    tracking = self.coarse_pending is not None or self.frame < self.coarse_quiet_until
+    tracking = self.coarse_pending is not None or self.coarse_watch is not None or self.coarse_late is not None or \
+      self.frame < max(self.coarse_quiet_until, self.up_blocked_until)
+    if tracking and not CS.out.cruiseState.enabled:
+      self._forget_steps()  # the ACC was cancelled (braking): a step it never got is not the car's fault
+      tracking = False
     cluster = round(CS.out.cruiseState.speedCluster * CV.MS_TO_KPH) if (coarse_allowed or tracking) else 0
+
+    if self.coarse_late is not None:
+      before, until = self.coarse_late
+      if cluster > before:
+        self._disable_coarse(f"an up step from {before} km/h landed late, at {cluster}")
+        self.coarse_late = None
+      elif self.frame >= until:
+        self.coarse_late = None
     if self.coarse_pending is not None and self._check_coarse_pending(cluster):
       return can_sends
+    if self.coarse_watch is not None:
+      landed, until = self.coarse_watch
+      if cluster != landed:
+        self._disable_coarse(f"the set speed moved again after an up step, {landed} -> {cluster}")
+        self.coarse_watch = None
+      elif self.frame < until:
+        return can_sends
+      else:
+        self.coarse_watch = None
     if self.frame < self.coarse_quiet_until:
+      return can_sends
+    if up and self.frame < self.up_blocked_until:
       return can_sends
 
     # set and resume buttons are used to achieve +1 and -1 button presses
     # make sure cruise state is already enabled to not enable car cruise user unintended
     if CS.out.cruiseState.enabled and (up or down):
       if (self.frame - self.last_button_frame) * DT_CTRL > 0.2:
-        coarse = coarse_allowed and coarse_step_lands(cluster, round(self.ICBM.vTarget), up, self.min_set_speed)
-        can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, up=up and not coarse,
-                                                             down=down and not coarse, coarse_up=up and coarse,
-                                                             coarse_down=down and coarse))
+        coarse = coarse_allowed and coarse_step_lands(cluster, target, up, self.min_set_speed) and \
+          (not up or self.target_stable >= COARSE_TARGET_STABLE_FRAMES)
+        if coarse:
+          can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, coarse_up=up, coarse_down=down))
+          CS.own_coarse_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
+          self.coarse_pending = [cluster, self.frame, up, 0]
+        else:
+          can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, up=up, down=down))
+          if self.coarse_pending is not None and down:
+            self.coarse_pending[3] += 1
         self.last_button_frame = self.frame
         # tell carstate this frame is ours so its echo is not parsed as a driver set/resume (or +/-) press
         CS.own_button_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
-        if coarse:
-          CS.own_coarse_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
-          self.coarse_pending = (cluster, self.frame, up)
 
     return can_sends

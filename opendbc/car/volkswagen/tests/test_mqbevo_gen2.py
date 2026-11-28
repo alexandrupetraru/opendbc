@@ -368,8 +368,10 @@ class FastStepCar:
   unknown), SET / RES (1 km/h) after FINE_LATENCY as ICBM's presses already do on this car."""
   FINE_LATENCY = 5
 
-  def __init__(self, set_kph, tap="multiple", latency=5, min_set=20, max_set=210):
+  def __init__(self, set_kph, tap="multiple", latency=5, min_set=20, max_set=210, second_after=None):
+    """second_after: frames after the first answer a tap is answered again (a car that actions it twice, late)."""
     self.set_kph, self.tap, self.latency, self.min_set, self.max_set = set_kph, CAR_TAPS[tap], latency, min_set, max_set
+    self.second_after = second_after
     self.queue = []
     self.coarse = self.fine = 0
 
@@ -377,6 +379,8 @@ class FastStepCar:
     b = dat[2]
     if b & 0x2 or b & 0x4:
       self.queue.append((frame + self.latency, "coarse", bool(b & 0x2)))
+      if self.second_after is not None:
+        self.queue.append((frame + self.latency + self.second_after, "coarse", bool(b & 0x2)))
       self.coarse += 1
     elif b & 0x1 or b & 0x8:
       self.queue.append((frame + self.FINE_LATENCY, "fine", bool(b & 0x8)))
@@ -419,10 +423,10 @@ class TestIcbmFastSteps(unittest.TestCase):
     d = bytes(sends[0][1])
     return {s: _le_signal(d, self.msg.sigs[s]) for s in ("GRA_Tip_Hoch", "GRA_Tip_Runter", "GRA_Tip_Setzen", "GRA_Tip_Wiederaufnahme")}
 
-  def drive(self, start, target, tap="multiple", latency=5, coarse=True, seconds=60., min_set=20):
+  def drive(self, start, target, tap="multiple", latency=5, coarse=True, seconds=60., min_set=20, second_after=None):
     """ICBM's requests (as it makes them: toward the target, fast steps allowed) against a car; the trace of set speeds."""
     icbm = self._interface()
-    car_ = FastStepCar(start, tap, latency, min_set=min_set)
+    car_ = FastStepCar(start, tap, latency, min_set=min_set, second_after=second_after)
     trace = [start]
     for frame in range(100, 100 + int(seconds * 100)):
       car_.step(frame)
@@ -478,7 +482,8 @@ class TestIcbmFastSteps(unittest.TestCase):
       t_slow = next(i for i, v in enumerate(slow) if v == target)
       assert t_fast <= t_slow, (start, target, t_fast, t_slow)
       if abs(start - target) >= 30:
-        assert car_fast.coarse > 0 and t_fast < t_slow * 0.6, (start, target, t_fast, t_slow)
+        # down is where it matters (a bend); up waits out a second answer after each step, so it gains less
+        assert car_fast.coarse > 0 and t_fast < t_slow * (0.6 if target < start else 0.75), (start, target, t_fast, t_slow)
 
   def test_any_car_answer_never_passes_the_target_going_up(self):
     for tap in CAR_TAPS:
@@ -497,10 +502,11 @@ class TestIcbmFastSteps(unittest.TestCase):
             trace, car_, icbm = self.drive(start, target, tap=tap, latency=latency)
             assert min(trace) >= 20
             assert trace[-1] == target
-            if tap in ("multiple", "relative", "stage1", "ignore"):
-              assert min(trace) >= target  # a car answering as a tap may, never under the target either
+            if tap in ("multiple", "relative", "stage1", "ignore") and latency * 0.01 < 0.3:
+              assert min(trace) >= target  # a car answering as a tap may, in time: never under the target either
             else:
-              assert min(trace) >= target - 10
+              # a late or odd answer (a car stepping 20) may land lower, on top of 1 km/h presses: slower, never faster
+              assert min(trace) >= target - 15
 
   def test_a_wrong_answer_turns_fast_steps_off_for_the_drive(self):
     for tap in ("double", "jump20", "wrong"):
@@ -514,9 +520,12 @@ class TestIcbmFastSteps(unittest.TestCase):
     assert icbm.coarse_disabled and car_.coarse == 2 and trace[-1] == 40
 
   def test_a_late_step_is_never_taken_twice(self):
-    # the car shows a step only after 0.8 s: no press of any kind until well after it lands
+    # the car shows a step only after 0.8 s: one step, no second one for a while, and it lands (lower is the safe side)
     trace, car_, icbm = self.drive(90, 50, latency=80)
-    assert trace[-1] == 50 and min(trace) >= 50
+    assert trace[-1] == 50 and min(trace) >= 40 and car_.coarse == 1
+    # going up the same car never passes the target
+    trace, car_, icbm = self.drive(50, 90, latency=80)
+    assert trace[-1] == 90 and max(trace) <= 90
 
   def test_plain_presses_are_sent_exactly_as_before(self):
     # with no fast step requested the interface is the original one: same frames, same frames' timing
@@ -541,6 +550,91 @@ class TestIcbmFastSteps(unittest.TestCase):
       new = self.icbm.update(cc_sp, self.CS, self.packer, frame, 0)
       ref = original(state, button, self.cruise.enabled, frame)
       assert (new[0] if new else None) == ref, frame
+
+  def test_a_tap_answered_twice_late_never_passes_the_target_going_up(self):
+    # review finding: a car that actions each tap a second time 0.3-0.8 s later
+    for second_after in (30, 50, 80):
+      for start, target in ((50, 120), (40, 90), (60, 85), (20, 70)):
+        with self.subTest(second_after=second_after, start=start, target=target):
+          trace, car_, icbm = self.drive(start, target, tap="relative", second_after=second_after, seconds=60.)
+          assert max(trace) <= target, (max(trace), target)
+          assert icbm.coarse_disabled  # the second answer gives the car away
+
+  def test_a_tap_landing_seconds_late_never_passes_the_target_going_up(self):
+    for latency in (400, 500, 700):
+      for tap in ("relative", "multiple"):
+        for start, target in ((50, 70), (60, 80), (40, 61)):
+          with self.subTest(latency=latency, tap=tap, start=start, target=target):
+            trace, car_, icbm = self.drive(start, target, tap=tap, latency=latency, seconds=60.)
+            assert max(trace) <= target, (max(trace), target)
+
+  def test_a_car_ignoring_taps_still_lowers_as_fast_as_without_fast_steps(self):
+    # review finding: an unshown down tap must not hold up the 1 km/h presses down (a bend is coming)
+    for start, target in ((87, 52), (100, 60), (80, 45)):
+      ignored, _, _ = self.drive(start, target, tap="ignore", seconds=30.)
+      plain, _, _ = self.drive(start, target, coarse=False, seconds=30.)
+      t_ignored = next(i for i, v in enumerate(ignored) if v <= target)
+      t_plain = next(i for i, v in enumerate(plain) if v <= target)
+      assert t_ignored <= t_plain + 35, (start, target, t_ignored, t_plain)  # the one 0.3 s wait for an answer
+
+  def test_braking_with_a_step_pending_is_not_counted_against_the_car(self):
+    icbm = self._interface()
+    for brake in range(3):
+      self.cruise.enabled = True
+      self.cruise.speedCluster = 90 / 3.6
+      cc = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.decreaseCoarse, vTarget=60))
+      frame = 1000 * (brake + 1)
+      assert icbm.update(cc, self.CS, self.packer, frame, 0)
+      self.cruise.enabled = False  # the driver brakes: the ACC cancels before the car shows the step
+      for f in range(1, 200):
+        icbm.update(cc, self.CS, self.packer, frame + f, 0)
+    assert icbm.coarse_unshown == 0 and not icbm.coarse_disabled
+
+  def test_no_up_step_toward_a_target_that_just_changed(self):
+    icbm = self._interface()
+    self.cruise.speedCluster = 50 / 3.6
+    sent = []
+    for frame in range(100, 140):
+      target = 80 if frame < 135 else 75 + (frame % 3)  # settled, then flickering
+      cc = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.increaseCoarse, vTarget=target))
+      for _, dat, _ in icbm.update(cc, self.CS, self.packer, frame, 0):
+        sent.append((frame, bytes(dat)[2] & 0x2))
+    assert sent and all(rocker == 0 for f, rocker in sent if f < 100 + 10), sent  # the first 0.1 s: 1 km/h only
+
+  def test_presses_on_every_vw_encoder(self):
+    # review finding: plain presses passed the fast-step arguments to the MQB / PQ builders (TypeError on every press,
+    # SCC-L on or off). Every call must fit the builder it goes to; only MEB / MQB Evo ever get a rocker tap.
+    import inspect
+    for flags in (0, VolkswagenFlags.PQ, VolkswagenFlags.MQB_EVO | VolkswagenFlags.MQB_EVO_GEN2, VolkswagenFlags.MEB):
+      for button in (SendButtonState.increase, SendButtonState.decrease, SendButtonState.increaseCoarse, SendButtonState.decreaseCoarse):
+        with self.subTest(flags=flags, button=button):
+          icbm = IntelligentCruiseButtonManagementInterface(SimpleNamespace(flags=flags), None)
+          real = icbm.CCS.create_acc_buttons_control
+          calls = []
+
+          def builder(*args, real=real, calls=calls, **kwargs):
+            inspect.signature(real).bind(*args, **kwargs)  # raises TypeError like the real call would
+            calls.append(kwargs)
+            return (0x12B, b"\x00" * 8, 0)
+          icbm.CCS = SimpleNamespace(create_acc_buttons_control=builder, __name__=icbm.CCS.__name__) if icbm.CCS is not mebcan else icbm.CCS
+          if icbm.CCS is mebcan:
+            continue
+          self.cruise.speedCluster = 87 / 3.6
+          cc = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=button, vTarget=52))
+          assert len(icbm.update(cc, self.CS, self.packer, 100, 0)) == 1
+          assert not calls[0].get("coarse_up") and not calls[0].get("coarse_down")
+
+  def test_our_rocker_tap_is_a_first_stage_tap(self):
+    if "GRA_Tip_Stufe_2" not in self.msg.sigs:
+      return
+    self.CS.gra_stock_values["GRA_Tip_Stufe_2"] = 1  # the driver's hand on the second stage
+    try:
+      bits = bytes(mebcan.create_acc_buttons_control(self.packer, 0, self.CS.gra_stock_values, coarse_down=True)[1])
+      assert _le_signal(bits, self.msg.sigs["GRA_Tip_Stufe_2"]) == 0
+      plain = bytes(mebcan.create_acc_buttons_control(self.packer, 0, self.CS.gra_stock_values, down=True)[1])
+      assert _le_signal(plain, self.msg.sigs["GRA_Tip_Stufe_2"]) == 1  # plain presses carry the stock frame as before
+    finally:
+      self.CS.gra_stock_values["GRA_Tip_Stufe_2"] = 0
 
   def test_rocker_bits_only_on_fast_steps(self):
     bits = self._send(SendButtonState.decreaseCoarse, 52, 100)

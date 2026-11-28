@@ -303,6 +303,17 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
           self.safety.set_controls_allowed(1)
           self.assertTrue(self._tx(self._button_msg(bus=bus, **kwargs)))
 
+  def test_distance_button_only_while_controls_allowed(self):
+    # openpilot never sends the distance button; with controls off nothing but cancel passes
+    for bus in (0, 2):
+      for gap in (1, 2, 3):
+        with self.subTest(bus=bus, gap=gap):
+          self.safety.set_controls_allowed(0)
+          self.assertFalse(self._tx(self._button_msg(bus=bus, gap=gap)))
+          self.assertFalse(self._tx(self._button_msg(bus=bus, gap=gap, cancel=1)))
+          self.safety.set_controls_allowed(1)
+          self.assertTrue(self._tx(self._button_msg(bus=bus, gap=gap)))
+
   def test_every_button_combination_while_controls_off(self):
     # with controls off only cancel (or nothing) passes, in any combination of set / up / down / resume
     self.safety.set_controls_allowed(0)

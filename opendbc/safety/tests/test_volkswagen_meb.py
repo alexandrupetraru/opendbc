@@ -171,8 +171,9 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
     values = {"EPS_Lenkmoment": abs(torque), "EPS_VZ_Lenkmoment": torque < 0}
     return self.packer.make_can_msg_safety("LH_EPS_03", 0, values)
 
-  def _button_msg(self, cancel=0, resume=0, _set=0, bus=2):
-    values = {"GRA_Abbrechen": cancel, "GRA_Tip_Setzen": _set, "GRA_Tip_Wiederaufnahme": resume}
+  def _button_msg(self, cancel=0, resume=0, _set=0, bus=2, up=0, down=0, gap=0):
+    values = {"GRA_Abbrechen": cancel, "GRA_Tip_Setzen": _set, "GRA_Tip_Wiederaufnahme": resume,
+              "GRA_Tip_Hoch": up, "GRA_Tip_Runter": down, "GRA_Verstellung_Zeitluecke": gap}
     return self.packer.make_can_msg_safety("GRA_ACC_01", bus, values)
 
   def test_curvature_measurements(self):
@@ -292,6 +293,26 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
     self.safety.set_controls_allowed(1)
     self.assertTrue(self._tx(self._button_msg(resume=1)))
 
+  def test_rocker_only_while_controls_allowed(self):
+    # sunnypilot ICBM's 10 km/h steps press the rocker (GRA_Tip_Hoch / GRA_Tip_Runter): never while controls are off
+    for bus in (0, 2):
+      for kwargs in ({"up": 1}, {"down": 1}, {"up": 1, "cancel": 1}, {"down": 1, "cancel": 1}):
+        with self.subTest(bus=bus, buttons=kwargs):
+          self.safety.set_controls_allowed(0)
+          self.assertFalse(self._tx(self._button_msg(bus=bus, **kwargs)))
+          self.safety.set_controls_allowed(1)
+          self.assertTrue(self._tx(self._button_msg(bus=bus, **kwargs)))
+
+  def test_every_button_combination_while_controls_off(self):
+    # with controls off only cancel (or nothing) passes, in any combination of set / up / down / resume
+    self.safety.set_controls_allowed(0)
+    for combo in range(16):
+      for cancel in (0, 1):
+        buttons = {"_set": combo & 1, "up": (combo >> 1) & 1, "down": (combo >> 2) & 1, "resume": (combo >> 3) & 1}
+        with self.subTest(combo=combo, cancel=cancel):
+          self.assertEqual(self._tx(self._button_msg(cancel=cancel, **buttons)), combo == 0)
+          self.assertFalse(self.safety.get_controls_allowed())
+
 
 class TestVolkswagenMebGen2StockSafety(TestVolkswagenMebStockSafety):
   def setUp(self):
@@ -307,6 +328,16 @@ class TestVolkswagenMqbEvoStockSafety(TestVolkswagenMebStockSafety):
     self.packer = CANPackerSafety("vw_mqbevo_generated")
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.volkswagenMqbEvo, 0)
+    self.safety.init_tests()
+
+
+# sunnypilot: MQB Evo Gen 2 on a camera harness (VW Tiguan Mk3, Audi RS3 2026): the configuration those cars run
+class TestVolkswagenMqbEvoGen2StockSafety(TestVolkswagenMebStockSafety):
+  def setUp(self):
+    self.packer = CANPackerSafety("vw_mqbevo_2024_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.volkswagenMqbEvo,
+                                 VolkswagenSafetyFlags.ALT_CRC_VARIANT_1 | VolkswagenSafetyFlags.DISABLE_RADAR)
     self.safety.init_tests()
 
 

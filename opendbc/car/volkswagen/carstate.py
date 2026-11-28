@@ -12,6 +12,8 @@ from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
 ButtonType = structs.CarState.ButtonEvent.Type
 # Buttons openpilot itself asserts in GRA_ACC_01 for Intelligent Cruise Button Management
 OWN_BUTTON_TYPES = (ButtonType.setCruise, ButtonType.resumeCruise)
+# ICBM's SCC-L fast steps also assert the rocker: its echo must not read as a driver +/- either
+OWN_COARSE_BUTTON_TYPES = (ButtonType.accelCruise, ButtonType.decelCruise)
 
 
 class CarState(CarStateBase, MadsCarState):
@@ -43,6 +45,7 @@ class CarState(CarStateBase, MadsCarState):
     # Frames left during which GRA_ACC_01 set/resume bits are treated as our own transmitted frame
     # echoing back through the parser (camera-integrated cars share the bus), not as driver input.
     self.own_button_frames_left = 0
+    self.own_coarse_frames_left = 0
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -60,6 +63,9 @@ class CarState(CarStateBase, MadsCarState):
     # those two buttons entirely (state is not updated, so no fabricated press/release edges are produced).
     # Every other button, including cancel, is processed normally.
     own_buttons = OWN_BUTTON_TYPES if self.own_button_frames_left > 0 else ()
+    if self.own_coarse_frames_left > 0:
+      own_buttons = own_buttons + OWN_COARSE_BUTTON_TYPES
+      self.own_coarse_frames_left -= 1
     if self.own_button_frames_left > 0:
       self.own_button_frames_left -= 1
 

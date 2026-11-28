@@ -114,6 +114,8 @@ class IntelligentCruiseButtonManagement:
     none = auto()
     increase = auto()
     decrease = auto()
+    increaseCoarse = auto()  # SCC-L fast steps: increase, 10 km/h steps allowed where they land at or short of vTarget
+    decreaseCoarse = auto()  # SCC-L fast steps: decrease, the same
 
 
 @auto_dataclass

@@ -23,7 +23,7 @@ from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum
 from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation,
                                            ICBM_OWN_BUTTON_ECHO_FRAMES)
 from opendbc.sunnypilot.car.volkswagen.icbm import (IntelligentCruiseButtonManagementInterface, minimum_set_speed_kph,
-                                                     ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2)
+                                                     ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2, COARSE_SETTLE_S, coarse_step_lands)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
@@ -346,6 +346,68 @@ class TestIcbmInterface(unittest.TestCase):
     assert CS.own_button_frames_left == 0
 
 
+class TestIcbmFastSteps(unittest.TestCase):
+  """SCC-L fast steps: a rocker tap (10 km/h to the next multiple) where it lands at or short of the target, otherwise
+  RES / SET (1 km/h); one step is never taken twice before the car shows it; the rocker echo is ours."""
+
+  def setUp(self):
+    dbc_name = DBC[CAR.AUDI_A3_MK4][Bus.pt]
+    self.packer = CANPacker(dbc_name)
+    self.msg = DBCFile(dbc_name).name_to_msg["GRA_ACC_01"]
+    stock = {name: 0 for name in self.msg.sigs}
+    stock.update({"COUNTER": 3, "GRA_Hauptschalter": 1, "GRA_Typ468": 2})
+    self.cruise = SimpleNamespace(enabled=True, speedCluster=87 / 3.6)
+    self.CS = SimpleNamespace(out=SimpleNamespace(cruiseState=self.cruise), gra_stock_values=stock,
+                              own_button_frames_left=0, own_coarse_frames_left=0)
+    self.icbm = IntelligentCruiseButtonManagementInterface(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO | VolkswagenFlags.MQB_EVO_GEN2), None)
+
+  def _send(self, button, target_kph, frame):
+    cc_sp = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=button, vTarget=target_kph))
+    sends = self.icbm.update(cc_sp, self.CS, self.packer, frame, 0)
+    if not sends:
+      return None
+    d = bytes(sends[0][1])
+    return {s: _le_signal(d, self.msg.sigs[s]) for s in ("GRA_Tip_Hoch", "GRA_Tip_Runter", "GRA_Tip_Setzen", "GRA_Tip_Wiederaufnahme")}
+
+  def test_a_step_lands_at_or_short_of_the_target(self):
+    assert coarse_step_lands(87, 52, up=False, min_kph=20)      # 87 -> 80
+    assert coarse_step_lands(60, 50, up=False, min_kph=20)      # 60 -> 50, exactly the target
+    assert not coarse_step_lands(55, 52, up=False, min_kph=20)  # 55 -> 50 would pass 52
+    assert not coarse_step_lands(28, 20, up=False, min_kph=30)  # never under the floor
+    assert coarse_step_lands(52, 70, up=True, min_kph=20)       # 52 -> 60
+    assert coarse_step_lands(60, 70, up=True, min_kph=20)       # 60 -> 70, exactly the target
+    assert not coarse_step_lands(65, 69, up=True, min_kph=20)   # 65 -> 70 would pass 69
+
+  def test_rocker_for_big_drops_then_one_unit_presses(self):
+    bits = self._send(SendButtonState.decreaseCoarse, 52, 100)
+    assert bits == {"GRA_Tip_Hoch": 0, "GRA_Tip_Runter": 1, "GRA_Tip_Setzen": 0, "GRA_Tip_Wiederaufnahme": 0}
+    assert self.CS.own_coarse_frames_left == ICBM_OWN_BUTTON_ECHO_FRAMES
+    self.cruise.speedCluster = 55 / 3.6
+    assert self._send(SendButtonState.decreaseCoarse, 52, 130)["GRA_Tip_Setzen"] == 1  # 55 -> 50 would pass 52
+
+  def test_rocker_up_never_past_the_target(self):
+    self.cruise.speedCluster = 52 / 3.6
+    assert self._send(SendButtonState.increaseCoarse, 70, 100)["GRA_Tip_Hoch"] == 1
+    self.cruise.speedCluster = 65 / 3.6
+    assert self._send(SendButtonState.increaseCoarse, 69, 200)["GRA_Tip_Wiederaufnahme"] == 1
+
+  def test_plain_presses_never_use_the_rocker(self):
+    for button, frame in ((SendButtonState.decrease, 100), (SendButtonState.increase, 200)):
+      bits = self._send(button, 52, frame)
+      assert bits["GRA_Tip_Hoch"] == 0 and bits["GRA_Tip_Runter"] == 0
+    assert self.CS.own_coarse_frames_left == 0
+
+  def test_waits_for_the_car_to_show_a_step(self):
+    assert self._send(SendButtonState.decreaseCoarse, 40, 100)["GRA_Tip_Runter"] == 1
+    # the car still shows 87: no second step, even after the 0.2 s press interval
+    assert self._send(SendButtonState.decreaseCoarse, 40, 125) is None
+    self.cruise.speedCluster = 80 / 3.6
+    assert self._send(SendButtonState.decreaseCoarse, 40, 130)["GRA_Tip_Runter"] == 1
+    # a car that never shows the step: the wait ends after COARSE_SETTLE_S
+    frame = 130 + int(COARSE_SETTLE_S * 100) + 1
+    assert self._send(SendButtonState.decreaseCoarse, 40, frame) is not None
+
+
 class TestCarStateOwnButtonEcho(unittest.TestCase):
   def setUp(self):
     CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
@@ -384,6 +446,18 @@ class TestCarStateOwnButtonEcho(unittest.TestCase):
     assert self.CS.own_button_frames_left == 0
     assert (ButtonType.setCruise, True) in self._events(GRA_Tip_Setzen=1)   # press still held past the window: real
     assert (ButtonType.setCruise, False) in self._events(GRA_Tip_Setzen=0)
+
+  def test_own_fast_step_echo_produces_no_rocker_events(self):
+    # SCC-L fast steps assert the rocker; its echo must not read as a driver +/- (which would pause ICBM and make
+    # openpilot adopt the car's set speed as the driver's)
+    self.CS.own_button_frames_left = self.CS.own_coarse_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
+    assert self._events(GRA_Tip_Runter=1) == set()
+    assert self._events(GRA_Tip_Runter=0) == set()
+    self.CS.own_button_frames_left = self.CS.own_coarse_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
+    assert self._events(GRA_Tip_Hoch=1) == set()
+    for _ in range(ICBM_OWN_BUTTON_ECHO_FRAMES):
+      self._events(GRA_Tip_Hoch=0)
+    assert (ButtonType.accelCruise, True) in self._events(GRA_Tip_Hoch=1)   # the window ends: real presses again
 
   def test_no_suppression_without_a_transmission(self):
     assert self.CS.own_button_frames_left == 0

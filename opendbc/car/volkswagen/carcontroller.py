@@ -14,6 +14,9 @@ from opendbc.sunnypilot.car.volkswagen.icbm import IntelligentCruiseButtonManage
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
+# HCA_03 frames that hold the measured curvature when HCA starts, so the panda and the ramp start from the same value
+HCA_SYNC_FRAMES = 2
+
 
 class HCAMitigation:
   """
@@ -59,6 +62,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.apply_torque_last = 0
     self.apply_curvature_last = 0.
     self.steering_power_last = 0
+    self.hca_sync_frames = 0
     self.accel_last = 0.
     self.long_jerk_control = LongControlJerk(dt=(DT_CTRL * self.CCP.ACC_CONTROL_STEP)) if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO) else None
     self.long_limit_control = LongControlLimit(dt=(DT_CTRL * self.CCP.ACC_CONTROL_STEP)) if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO) else None
@@ -97,8 +101,20 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
           # no closed loop correction for FORD as long as the current curvature car signal is verified
           steer_correction = CS.out_ic.steeringCurvature - CC.currentCurvature + CC_IC.rollCompensation if not (self.CP.flags & VolkswagenFlags.FORD_CAR) else 0.
           apply_curvature = actuators.curvature + steer_correction
-          apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
-                                                                    CS.out_ic.steeringCurvature, CC.latActive, self.CCP.STEER_STEP)
+          # Starting HCA: the panda checks the first request against the measured curvature if lateral was not allowed
+          # the frame before, and after any refused frame (inactive_curvature_is_measured); otherwise against the 0
+          # last sent. A ramp from 0 was refused frame after frame on engaging in a bend or while the driver steered
+          # (up to 5 s on the Tiguan). So hold the measured curvature for the first frames: one the panda takes either
+          # way, or one refused that leaves the panda on the measured curvature for the next. Then ramp from there
+          if self.steering_power_last == 0:
+            self.hca_sync_frames = HCA_SYNC_FRAMES
+          if self.hca_sync_frames > 0:
+            self.hca_sync_frames -= 1
+            apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(CS.out_ic.steeringCurvature, CS.out_ic.steeringCurvature, CS.out.vEgoRaw,
+                                                                      CS.out_ic.steeringCurvature, CC.latActive, self.CCP.STEER_STEP)
+          else:
+            apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
+                                                                      CS.out_ic.steeringCurvature, CC.latActive, self.CCP.STEER_STEP)
 
           min_power = max(self.steering_power_last - self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MIN)
           max_power = min(self.steering_power_last + self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MAX)

@@ -808,5 +808,56 @@ class TestIcbmMinimumSetSpeed(unittest.TestCase):
       with self.subTest(platform=platform):
         assert minimum_set_speed_kph(SimpleNamespace(flags=platform.config.flags)) is None
 
+
+class TestHcaStart(unittest.TestCase):
+  """Starting HCA in a bend: the panda (inactive_curvature_is_measured) checks the first request against the measured
+  curvature, so HCA_03 must start there, not ramp from the 0 it sent while off."""
+  MEASURED = 0.02  # 1/m: a bend, 2 m/s^2 at 10 m/s
+  V_EGO = 10.
+
+  def setUp(self):
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    self.CI = CarInterface(CP, CP_SP, CP_IC)
+    self.now = 0
+
+  def _hca_frames(self, lat_active: bool, frames: int, target: float = 0.) -> list[tuple[bool, float]]:
+    CC = structs.CarControl(enabled=lat_active, latActive=lat_active, currentCurvature=self.MEASURED)
+    CC.actuators.curvature = target
+    CC = CC.as_reader()
+    out = []
+    for _ in range(frames):
+      self.CI.update([])  # parses nothing: the state's stock values exist, then the bend is set
+      CS = self.CI.CS
+      CS.out.vEgo = CS.out.vEgoRaw = self.V_EGO
+      CS.out_ic.steeringCurvature = self.MEASURED
+      _, sends = self.CI.CC.update(CC, structs.CarControlSP(), structs.CarControlIC(), CS, self.now)
+      self.now += int(0.01 * 1e9)
+      for addr, dat, _bus in sends:
+        if addr == 0x303:
+          magnitude = (int.from_bytes(dat[3:5], 'little') & 0x7FFF) * 6.7e-6
+          out.append((((dat[1] >> 4) & 0xF) == 4, magnitude if (dat[4] >> 7) & 1 else -magnitude))
+    return out
+
+  def test_hca_starts_at_the_measured_curvature_then_ramps(self):
+    off = self._hca_frames(False, 20)
+    assert off and all(not enabled and curvature == 0 for enabled, curvature in off)
+
+    on = self._hca_frames(True, 20, target=0.)
+    assert all(enabled for enabled, _ in on)
+    step = self.CI.CC.CCP.CURVATURE_LIMITS.MAX_LATERAL_JERK / self.V_EGO ** 2 * (self.CI.CC.CCP.STEER_STEP * 0.01)
+    # the panda takes the first two whichever reference it holds: within one CAN step of the measured curvature
+    for _, curvature in on[:2]:
+      assert abs(curvature - self.MEASURED) < 2 * 6.7e-6, curvature
+    # then a normal ramp toward the target, from the measured curvature
+    for (_, a), (_, b) in zip(on[1:], on[2:], strict=False):
+      assert b <= a and a - b <= step + 2 * 6.7e-6
+    assert on[-1][1] < self.MEASURED - step
+
+  def test_running_hca_is_not_reheld(self):
+    self._hca_frames(True, 20, target=0.)  # HCA already running and ramping down
+    later = self._hca_frames(True, 10, target=0.)
+    assert all(abs(curvature - self.MEASURED) > 2 * 6.7e-6 for _, curvature in later)
+
+
 if __name__ == "__main__":
   unittest.main()

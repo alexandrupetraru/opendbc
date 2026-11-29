@@ -18,11 +18,11 @@ GEAR_MAP = {
 
 
 class CarState(CarStateBase):
-  def __init__(self, CP, CP_SP=None):
-    super().__init__(CP, CP_SP)
+  def __init__(self, CP, CP_SP, CP_IC):
+    super().__init__(CP, CP_SP, CP_IC)
     self.lkas_hud = {}
 
-  def update(self, can_parsers) -> structs.CarState:
+  def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     ret = structs.CarState()
@@ -82,7 +82,7 @@ class CarState(CarStateBase):
     self.lkas_hud = copy.copy(cp_cam.vl["LKAS_HUD_ADAS"])
 
     ret_sp = structs.CarStateSP()
-    return ret, ret_sp
+    return ret, ret_sp, structs.CarStateIC()
 
   @staticmethod
   def get_can_parsers(CP, CP_SP=None):

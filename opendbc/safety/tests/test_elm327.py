@@ -19,7 +19,6 @@ class TestElm327(TestDefaultRxHookBase):
                                       *[0x18DB33F1],  # 29-bit UDS functional address
                                       *range(VW_DIAG_17FC_BASE, VW_DIAG_17FC_BASE + 0x100)  # VW custom diag range
                                       ] for bus in range(4)]
-  FWD_BUS_LOOKUP = {}
 
   def test_tx_hook(self):
     # ensure we can transmit arbitrary data on allowed addresses
@@ -35,9 +34,9 @@ class TestElm327(TestDefaultRxHookBase):
 
     # TODO: perform this check for all addresses
     # 4 to 15 are reserved ISO-TP frame types (https://en.wikipedia.org/wiki/ISO_15765-2)
-    for byte in range(0xff):
+    for byte in range(0x100):
       should_tx = (byte >> 4) <= 3
-      self.assertEqual(should_tx, self._tx(common.make_msg(0, GM_CAMERA_DIAG_ADDR, dat=bytes([byte] * 8))))
+      self.assertEqual(should_tx, self._tx(common.make_msg(0, GM_CAMERA_DIAG_ADDR, dat=bytes([byte]) + bytes(7))))
 
     # VW diag range → only ISO-TP frames 0x0–0x3 allowed
     for addr in [VW_DIAG_17FC_BASE]:

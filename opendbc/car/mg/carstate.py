@@ -16,7 +16,7 @@ GEAR_MAP = {
 
 
 class CarState(CarStateBase):
-  def update(self, can_parsers) -> structs.CarState:
+  def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     ret = structs.CarState()
@@ -66,7 +66,7 @@ class CarState(CarStateBase):
     # Seatbelt
     ret.seatbeltUnlatched = cp.vl["GW_HSC2_SDM_FrP00"]["DrvrSbltAtcHSC2"] != 1
 
-    return ret, ret_sp
+    return ret, ret_sp, structs.CarStateIC()
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):

@@ -293,7 +293,8 @@ class CarState(CarStateBase, MadsCarState):
       pt_cp.vl["ESC_51"]["HR_Radgeschw"],
     )
 
-    if self.CP.flags & VolkswagenFlags.KOMBI_PRESENT:
+    # only MQB Evo's DBCs carry Kombi_01: an MEB car whose fingerprint shows 0x30B would otherwise fail every frame
+    if self.CP.flags & VolkswagenFlags.KOMBI_PRESENT and "Kombi_01" in pt_cp.dbc.name_to_msg:
       ret.vEgoCluster = pt_cp.vl["Kombi_01"]["KBI_angez_Geschw"] * CV.KPH_TO_MS
     ret.standstill = ret.vEgoRaw == 0
 
@@ -378,7 +379,10 @@ class CarState(CarStateBase, MadsCarState):
 
     self.acc_type = ext_cp.vl["ACC_18"]["ACC_Typ"] if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else 2 # 2: acc stop and go
     if self.CP.flags & VolkswagenFlags.MQB_EVO:
-      self.esp_standstill = bool(pt_cp.vl["ESC_50"]["Standstill"])
+      # MQB Evo Gen 2 (the 2024 DBC: Tiguan Mk3, A3 Mk4) lays ESC_50 out like MEB, a 2-bit motion state where
+      # Gen 1 has a standstill bit: reading "Standstill" there raised on every frame
+      esc_50 = pt_cp.vl["ESC_50"]
+      self.esp_standstill = bool(esc_50["Standstill"]) if "Standstill" in esc_50 else esc_50["Motion_State"] == 3
       self.esp_hold_confirmation = bool(pt_cp.vl["ESP_21"]["ESP_Haltebestaetigung"])
     else:
       self.esp_standstill = pt_cp.vl["ESC_50"]["Motion_State"] == 3

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_ELM327_H
+#define SAFETY_MODES_ELM327_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/defaults.h"
@@ -11,10 +12,10 @@ static bool elm327_tx_hook(const CANPacket_t *msg) {
   const unsigned int VW_DIAG_17FC_BASE = 0x17FC0000U;  // TX to ECU (RX at 0x17FE00NN)
  
   bool tx = true;
-  int len = GET_LEN(msg);
+  uint32_t len = GET_LEN(msg);
 
   // All ISO 15765-4 messages must be 8 bytes long
-  if (len != 8) {
+  if (len != 8U) {
     tx = false;
   }
 
@@ -28,9 +29,9 @@ static bool elm327_tx_hook(const CANPacket_t *msg) {
   }
 
   // GM camera uses non-standard diagnostic address, this has no control message address collisions
-  if ((msg->addr == GM_CAMERA_DIAG_ADDR) && (len == 8)) {
+  if ((msg->addr == GM_CAMERA_DIAG_ADDR) && (len == 8U)) {
     // Only allow known frame types for ISO 15765-2
-    if ((msg->data[0] & 0xF0U) > 0x30U) {
+    if ((msg->data[0] >> 4) > 3U) {
       tx = false;
     }
   }
@@ -47,8 +48,9 @@ static bool elm327_tx_hook(const CANPacket_t *msg) {
 }
 
 // If safety_param == 0, bus 1 is multiplexed to the OBD-II port
-const safety_hooks elm327_hooks = {
+static const safety_hooks elm327_hooks = {
   .init = nooutput_init,
-  .rx = default_rx_hook,
   .tx = elm327_tx_hook,
 };
+
+#endif  // SAFETY_MODES_ELM327_H

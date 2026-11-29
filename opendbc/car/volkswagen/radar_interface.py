@@ -60,7 +60,10 @@ class RadarInterface(RadarInterfaceBase):
   def update(self, can_strings):
     """Entrypoint called by the vehicle loop every CAN tick."""
     if self.radar_off_can or self.rcp is None:
-      return super().update(None)
+      # no radar points: empty radar data at 20 Hz keeps radard running (what the base class did before it began
+      # parsing whenever a parser exists)
+      self.frame += 1
+      return structs.RadarData() if self.frame % 5 == 0 else None
 
     vls = self.rcp.update(can_strings)
     self.updated_messages.update(vls)
@@ -71,6 +74,10 @@ class RadarInterface(RadarInterfaceBase):
     radar_data = self._process_radar_frame()
     self.updated_messages.clear()
     return radar_data
+
+  def _update(self, rcp, updated_messages):
+    # the radar base's per-frame entry point (called by its update and by the car interface tests)
+    return self._process_radar_frame()
 
   def _process_radar_frame(self):
     ret = structs.RadarData()

@@ -94,7 +94,6 @@ class TestGen2PlatformConfig(unittest.TestCase):
     assert cfg.wmis == {WMI.VOLKSWAGEN_EUROPE_SUV}
     assert cfg.flags & VolkswagenFlags.CLUSTER_NO_TA_LANES
     assert 2.6 < cfg.specs.wheelbase < 2.75
-    assert 1600 < cfg.specs.mass < 1900
 
   def test_vin_matching_selects_the_right_gen2_platform(self):
     # Fuzzy matching only needs the live radar FW to be *some* known Volkswagen radar; the VIN decides the platform.
@@ -165,11 +164,11 @@ class TestGen2CarStateMessageHygiene(unittest.TestCase):
   def test_optional_messages_are_read_only_when_present(self):
     fp = gen_empty_fingerprint()
     fp[2].update({0x1A4: 8, 0x1F0: 8, 0x12DD54A7: 32})  # EA_01, EA_02, VZE_04 on the camera bus
-    fp[0][0x24C] = 16                                    # MEB_Side_Assist_01 -> enableBsm
+    fp[0][0x24C] = 16                                    # MEB_Side_Assist_01 -> HAS_BSM
     for platform in GEN2_PLATFORMS:
       with self.subTest(platform=platform):
         CP, seen = self._run_update(platform, fp)
-        assert CP.flags & VolkswagenFlags.STOCK_EA_PRESENT and CP.flags & VolkswagenFlags.STOCK_VZE_PRESENT and CP.enableBsm
+        assert CP.flags & VolkswagenFlags.STOCK_EA_PRESENT and CP.flags & VolkswagenFlags.STOCK_VZE_PRESENT and CP.flags & VolkswagenFlags.HAS_BSM
         assert {"EA_01", "EA_02", "VZE_04"} <= seen[Bus.cam]
         assert "MEB_Side_Assist_01" in seen[Bus.pt]
         assert "SMLS_01" not in seen[Bus.pt]

@@ -33,7 +33,8 @@ class CarState(CarStateBase, MadsCarState):
     self.enable_predicative_speed_limit = False
     self.enable_pred_react_to_speed_limits = False
     self.enable_pred_react_to_curves = False
-    self.speed_limit_mgr = SpeedLimitManager(CP, speed_limit_max_kph=120, predicative=False, predicative_speed_limit=False, predicative_curve=False)
+    self.speed_limit_mgr = SpeedLimitManager(CP, speed_limit_max_kph=120, predicative=False, predicative_speed_limit=False, predicative_curve=False,
+                                             lookahead=bool(CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT))
     self.speed_limit_predicative_type = 0
     self.force_rhd_for_bsm = False
     self.acc_type = 0
@@ -466,6 +467,7 @@ class CarState(CarStateBase, MadsCarState):
     self.speed_limit_predicative_type = ret_ic.cruiseSpeedLimitPredicativeType
 
     ret_sp.speedLimit = ret_ic.cruiseSpeedLimit
+    ret_sp.speedLimitAhead, ret_sp.speedLimitAheadDistance = self.speed_limit_mgr.get_speed_limit_ahead()
     
     # Update button states for turn signals and ACC controls, capture all ACC button state/config for passthrough
     # turn signal effect
@@ -618,6 +620,12 @@ class CarState(CarStateBase, MadsCarState):
     perm_fault = (drive_mode and hca_status == "DISABLED") or (self.eps_init_complete and hca_status == "FAULT")
     warning = drive_mode and hca_watchdog_fail
     temp_fault = (drive_mode and hca_status in ("REJECTED", "PREEMPTED")) or not self.eps_init_complete
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2 and perm_fault:
+      # This EPS steers for openpilot (it is not a rack without HCA), so DISABLED or FAULT is the rack refusing for a while
+      # (on Gen 2 the car's own lateral functions also reach it over Ethernet). A permanent fault said "LKAS Fault:
+      # Restart the Car" mid-drive with no way to engage again; restarting does not clear an EPS fault anyway. As a
+      # temporary fault openpilot hands over the same way and engages again as soon as the rack reports ready
+      temp_fault, perm_fault = True, False
     return temp_fault, perm_fault, warning
     
   def update_acc_fault(self, acc_fault, transient_inhibit=False, recovery_frames=10):

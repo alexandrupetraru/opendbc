@@ -759,6 +759,40 @@ class TestHcaStatusWatchdog(unittest.TestCase):
     assert not tripped
 
 
+class TestEpsFaultRecoverable(unittest.TestCase):
+  """On the Tiguan Mk3 an EPS that reports DISABLED or FAULT mid-drive is a temporary fault: openpilot hands over and can
+  engage again once the rack is ready, with no "Restart the Car" (an EPS fault is not cleared by restarting anyway)."""
+
+  def _states(self, platform):
+    CP, CP_SP, CP_IC = _gen2_car_params(platform)
+    CS = CarState(CP, CP_SP, CP_IC)
+    CS.frame = 1000
+    out = {}
+    for status in ("READY", "ACTIVE", "DISABLED", "FAULT", "REJECTED", "PREEMPTED"):
+      out[status] = CS.update_hca_state(status, drive_mode=True)[:2]
+    return CS, out
+
+  def test_tiguan_faults_are_temporary(self):
+    _, out = self._states(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    for status in ("DISABLED", "FAULT"):
+      temp, perm = out[status]
+      assert temp and not perm, status
+    for status in ("READY", "ACTIVE"):
+      assert out[status] == (False, False), status
+    assert out["REJECTED"] == (True, False)
+
+  def test_recovers_when_the_rack_is_ready(self):
+    CS, _ = self._states(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    assert CS.update_hca_state("FAULT", drive_mode=True)[:2] == (True, False)
+    assert CS.update_hca_state("READY", drive_mode=True)[:2] == (False, False)
+
+  def test_disabled_in_park_is_not_a_fault(self):
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = CarState(CP, CP_SP, CP_IC)
+    CS.frame = 1000
+    assert CS.update_hca_state("DISABLED", drive_mode=False)[:2] == (False, False)
+
+
 class TestPredictiveRouteDataBus(unittest.TestCase):
   """PSD_04/05/06 are read from whichever bus the car puts them on, and only when they are present."""
   PSD = (0x462, 0x463, 0x464)

@@ -221,3 +221,5 @@ class CarParamsIC:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  speedLimitAhead: float = auto_field()          # m/s, the most demanding lower limit on the route ahead, 0 for none
+  speedLimitAheadDistance: float = auto_field()  # m to it

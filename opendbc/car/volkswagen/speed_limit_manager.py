@@ -3,12 +3,21 @@ import math
 import time
 from dataclasses import dataclass, field
 
+from opendbc.car import DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.volkswagen.values import VolkswagenFlags
 
 
 NOT_SET = 0
 SPEED_SUGGESTED_MAX_HIGHWAY_GER_KPH = 130  # 130 kph in Germany
+# Look-ahead for a cruise that lowers its set speed before a sign (stock ACC + ICBM): the most demanding lower limit on
+# the car's most likely route. Replayed on the owner's Bucharest drive (2026-11-30): 12 of 13 drops that needed slowing
+# were announced 400-2256 m ahead, the point within 45 m in 9 (else early, the safe side). At town junctions the most
+# likely route is a guess: 13 of 28 lower limits listed never came. A limit behind a fork counts only from a road this
+# fast, which kept 9 of 10 true ones and none of the 3 false ones
+LOOKAHEAD_M = 1500.
+LOOKAHEAD_FORK_TRUST_KPH = 70
+LOOKAHEAD_DEAD_RECKON_M = 300.  # an ambiguous map match (common right before a point) carries the last one this far
 STREET_TYPE_URBAN = 1
 STREET_TYPE_NONURBAN = 2
 STREET_TYPE_HIGHWAY = 3
@@ -101,8 +110,12 @@ class SpeedLimitManager:
   """
 
   def __init__(self, car_params, speed_limit_max_kph=SPEED_SUGGESTED_MAX_HIGHWAY_GER_KPH,
-               predicative=False, predicative_speed_limit=False, predicative_curve=False):
+               predicative=False, predicative_speed_limit=False, predicative_curve=False, lookahead=False):
     self.CP = car_params
+    self.lookahead = lookahead
+    self._ahead_kph = NOT_SET
+    self._ahead_m = 0.0
+    self._ahead_reckoned_m = 0.0
     self.v_limit_psd = NOT_SET
     self.v_limit_psd_next = NOT_SET
     self.v_limit_psd_legal = NOT_SET
@@ -246,11 +259,12 @@ class SpeedLimitManager:
       self._get_speed_limit_psd_next(current_speed_ms)
     else:
       self._reset_predicative()
-
     self._update_speed_protection()
     self._update_map_mismatch()
     self._get_speed_limit_psd()
     self._update_legal_limit()
+    if self.lookahead:
+      self._update_speed_limit_ahead(current_speed_ms)
 
   def _get_predicative_output(self):
     active_limit = self.v_limit_output_last
@@ -267,11 +281,64 @@ class SpeedLimitManager:
         output_speed, output_type = protected
     return output_speed, output_type
 
+  def get_speed_limit_ahead(self):
+    """(m/s, m): the most demanding lower speed limit within LOOKAHEAD_M on the most likely route, or (0, 0)."""
+    if self._ahead_kph == NOT_SET:
+      return 0.0, 0.0
+    return self._ahead_kph * CV.KPH_TO_MS, self._ahead_m
+
+  def _first_fork_index(self):
+    for index, key in enumerate(self._route):
+      if sum(1 for child in self.predicative_segments[key].children if child in self.predicative_segments) > 1:
+        return index
+    return None
+
+  def _update_speed_limit_ahead(self, current_speed_ms, dt=DT_CTRL):
+    if self._position_ambiguous or not self._current_valid or self._current_key not in self.predicative_segments:
+      if self._ahead_kph != NOT_SET and self._ahead_reckoned_m < LOOKAHEAD_DEAD_RECKON_M:
+        step = max(current_speed_ms, 0.0) * dt
+        self._ahead_m -= step
+        self._ahead_reckoned_m += step
+        if self._ahead_m > 0.0:
+          return
+      self._ahead_kph, self._ahead_m = NOT_SET, 0.0
+      return
+    self._ahead_reckoned_m = 0.0
+    self._ahead_kph, self._ahead_m = NOT_SET, 0.0
+    self._ensure_route_cache()
+    if not self._route:
+      return
+    current_seg = self.predicative_segments[self._route[0]]
+    progress = max(0.0, current_seg.length - self._current_remaining)
+    current = self._current_limit()
+    fork = self._first_fork_index()
+    best = None
+    for index, event in enumerate(self._events):
+      if event.event_type != PSD_TYPE_SPEED_LIMIT or event.speed == NOT_SET:
+        continue
+      distance = self._event_start_positions[index] - progress
+      if not 0.0 < distance <= LOOKAHEAD_M or (current != NOT_SET and event.speed >= current):
+        continue
+      if fork is not None and self._route_index[event.segment_key] > fork and \
+         (current == NOT_SET or current < LOOKAHEAD_FORK_TRUST_KPH):
+        continue  # in town the car may turn off before it
+      demand = (current_speed_ms ** 2 - (event.speed * CV.KPH_TO_MS) ** 2) / (2.0 * max(distance, 1.0))
+      if best is None or demand > best[0]:
+        best = (demand, event.speed, distance)
+    if best is not None:
+      self._ahead_kph, self._ahead_m = best[1], best[2]
+
   def get_speed_limit_predicative(self):
     return self._get_predicative_output()[0] * CV.KPH_TO_MS
 
   def get_speed_limit_predicative_type(self):
     return self._get_predicative_output()[1]
+
+  def _current_limit(self):
+    """The limit get_speed_limit reports, without its side effects."""
+    vze = self.v_limit_vze if not self.v_limit_vze_sanity_error else NOT_SET
+    limit = next((v for v in (vze, self.v_limit_psd, self.v_limit_psd_legal) if v != NOT_SET), NOT_SET)
+    return min(limit, self.v_limit_max) if limit != NOT_SET else NOT_SET
 
   def get_speed_limit(self):
     vze = self.v_limit_vze if not self.v_limit_vze_sanity_error else NOT_SET
@@ -884,6 +951,7 @@ class SpeedLimitManager:
     return (
       self.predicative_speed_limit,
       self.predicative_curve,
+      self.lookahead,
       tuple(
         (
           key, seg.length, seg.curvature_begin, seg.curvature_end, seg.street_type, seg.on_ramp_exit,
@@ -960,7 +1028,7 @@ class SpeedLimitManager:
     events = []
     for key in self._route:
       seg = self.predicative_segments[key]
-      if self.predicative_speed_limit and seg.speed_quality:
+      if (self.predicative_speed_limit or self.lookahead) and seg.speed_quality:
         events.append(RouteEvent(key, seg.speed_offset, seg.speed_offset, seg.speed, PSD_TYPE_SPEED_LIMIT, self._route_revision))
       if self.predicative_curve:
         events.extend(self._curve_events_for_segment(seg))
@@ -1057,8 +1125,8 @@ class SpeedLimitManager:
       is_committed = index == self._committed_event_index
       if is_committed:
         committed = (event, distance, active_curve, index)
-      if event.event_type == PSD_TYPE_SPEED_LIMIT and distance <= 0:
-        continue
+      if event.event_type == PSD_TYPE_SPEED_LIMIT and (distance <= 0 or not self.predicative_speed_limit):
+        continue  # (speed-limit events are on the route for the look-ahead too; pACC takes them only when asked)
       target_speed_ms = event.speed * CV.KPH_TO_MS
       if target_speed_ms >= current_speed_ms and not active_curve:
         continue

@@ -992,3 +992,70 @@ class TestSpeedLimitManager(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestSpeedLimitAhead(unittest.TestCase):
+  """The look-ahead for a cruise that lowers its set speed before a sign (stock ACC + ICBM)."""
+  RAW_90, RAW_50, RAW_30, RAW_70 = 15, 11, 7, 13  # (raw - 1) * 5 under 50, 50 + (raw - 11) * 10 from it
+
+  def setUp(self):
+    self.manager = SpeedLimitManager(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO), lookahead=True)
+
+  def update(self, speed_kph, psd_04=None, psd_05=None, psd_06=None):
+    self.manager.update(speed_kph * CV.KPH_TO_MS, psd_04 or {}, psd_05 or {}, psd_06 or {}, {}, False, {})
+
+  def route(self, current_raw, ahead_raw, remaining=300, fork=False):
+    self.update(90, segment(2, length=400), position(2, remaining))
+    self.update(90, psd_05=position(2, remaining), psd_06=speed_attribute(2, current_raw))
+    self.update(90, segment(3, parent_id=2, length=400), position(2, remaining))
+    if fork:
+      self.update(90, segment(4, parent_id=2, length=400, likely=False), position(2, remaining))
+    self.update(90, psd_05=position(2, remaining), psd_06=speed_attribute(3, ahead_raw))
+    self.update(90, psd_05=position(2, remaining))
+
+  def test_lower_limit_ahead_with_its_distance(self):
+    self.route(self.RAW_90, self.RAW_50)
+    speed, distance = self.manager.get_speed_limit_ahead()
+    self.assertAlmostEqual(speed, 50 * CV.KPH_TO_MS)
+    self.assertAlmostEqual(distance, 300.)
+    self.update(90, psd_05=position(2, 120))
+    self.assertAlmostEqual(self.manager.get_speed_limit_ahead()[1], 120.)
+
+  def test_a_higher_or_equal_limit_is_not_announced(self):
+    self.route(self.RAW_50, self.RAW_90)
+    self.assertEqual(self.manager.get_speed_limit_ahead(), (0.0, 0.0))
+
+  def test_behind_a_fork_only_from_a_fast_road(self):
+    self.route(self.RAW_90, self.RAW_50, fork=True)  # 90: the route guess holds on fast roads
+    self.assertAlmostEqual(self.manager.get_speed_limit_ahead()[0], 50 * CV.KPH_TO_MS)
+    self.setUp()
+    self.route(self.RAW_50, self.RAW_30, fork=True)  # in town the car may turn off before it
+    self.assertEqual(self.manager.get_speed_limit_ahead(), (0.0, 0.0))
+    self.setUp()
+    self.route(self.RAW_50, self.RAW_30)  # no fork: announced in town too
+    self.assertAlmostEqual(self.manager.get_speed_limit_ahead()[0], 30 * CV.KPH_TO_MS)
+
+  def test_carried_through_an_ambiguous_match_by_the_distance_driven(self):
+    self.route(self.RAW_90, self.RAW_50)
+    for _ in range(100):  # 1 s at 72 km/h
+      self.update(72, psd_05=position(2, 250, unique=False))
+    speed, distance = self.manager.get_speed_limit_ahead()
+    self.assertAlmostEqual(speed, 50 * CV.KPH_TO_MS)
+    self.assertAlmostEqual(distance, 300. - 20., places=3)
+    for _ in range(2000):  # beyond the dead-reckoning distance: dropped
+      self.update(72, psd_05=position(2, 250, unique=False))
+    self.assertEqual(self.manager.get_speed_limit_ahead(), (0.0, 0.0))
+
+  def test_predictive_cruise_unchanged_by_the_look_ahead(self):
+    # pACC reacting to curves only must not start reacting to speed limits because the look-ahead lists them
+    manager = SpeedLimitManager(SimpleNamespace(flags=VolkswagenFlags.MEB), predicative=True, predicative_speed_limit=False,
+                                predicative_curve=True, lookahead=True)
+    self.manager = manager
+    self.route(self.RAW_90, self.RAW_30, remaining=100)
+    self.assertEqual(manager.get_speed_limit_predicative(), 0.0)
+    self.assertGreater(manager.get_speed_limit_ahead()[0], 0.0)
+
+  def test_off_by_default(self):
+    self.manager = SpeedLimitManager(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO))
+    self.route(self.RAW_90, self.RAW_50)
+    self.assertEqual(self.manager.get_speed_limit_ahead(), (0.0, 0.0))

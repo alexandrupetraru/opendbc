@@ -223,3 +223,8 @@ class CarStateSP:
   speedLimit: float = auto_field()
   speedLimitAhead: float = auto_field()          # m/s, the most demanding lower limit on the route ahead, 0 for none
   speedLimitAheadDistance: float = auto_field()  # m to it
+  # the car's map (VW PSD) on its most likely route: bend segments ahead as (start, end) pairs, curvature linear between
+  routeAheadValid: bool = auto_field()
+  routeCurvatureDist: list[float] = auto_field()  # m
+  routeCurvature: list[float] = auto_field()      # 1/m, signed (left > 0)
+  streetType: int = auto_field()                  # current road: 0 unknown, 1 inside a built-up area, 2 outside, 3 motorway

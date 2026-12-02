@@ -8,10 +8,12 @@ from opendbc.car.volkswagen.speed_limit_manager import (
   CURVE_PROFILE_STEP_M, DECELERATION_PREDICATIVE, MAX_PSD_SEGMENTS, NOT_SET, PSD_05_FIELDS,
   PSD_CURVE_LATERAL_ACCEL, PSD_TYPE_CURV_SPEED, PSD_TYPE_SPEED_LIMIT, SPEED_SEGMENT_PROTECTION_TIME_S, SpeedLimitManager,
 )
+from opendbc.car.volkswagen import speed_limit_manager as slm
 from opendbc.car.volkswagen.values import VolkswagenFlags
 
 
-CURVATURE_RAW_80_KPH = 39
+CURVATURE_RAW_80_KPH = 39  # a bend of 80 km/h at the old 2.8 m/s^2; 70 km/h at PSD_CURVE_LATERAL_ACCEL = 2.2
+CURVE_KPH_RAW_39 = 70
 CURVATURE_RAW_95_KPH = 47
 
 
@@ -99,7 +101,10 @@ class TestSpeedLimitManager(unittest.TestCase):
 
   def test_tuning_constants(self):
     self.assertEqual(SPEED_SEGMENT_PROTECTION_TIME_S, 5.0)
-    self.assertEqual(PSD_CURVE_LATERAL_ACCEL, 2.8)
+    self.assertEqual(PSD_CURVE_LATERAL_ACCEL, 2.2)
+    # under how far the Gen 2 rack is known to follow (where openpilot warns), with a margin
+    from opendbc.car.volkswagen.values import RACK_TESTED_LATERAL_ACCEL
+    self.assertLessEqual(PSD_CURVE_LATERAL_ACCEL, RACK_TESTED_LATERAL_ACCEL - 0.3 + 1e-9)
 
   def test_vw_calibrated_curvature_decode(self):
     expected = {
@@ -898,7 +903,7 @@ class TestSpeedLimitManager(unittest.TestCase):
     self.assertEqual(self.manager.get_speed_limit_predicative(), NOT_SET)
 
   def test_lower_psd_speed_limit_within_active_curve(self):
-    # A curve is active (cap 80). A follow-on segment within the curve carries
+    # A curve is active (cap 70). A follow-on segment within the curve carries
     # a lower PSD speed limit (50). The speed limit must win over the curve cap
     # as the predicative target, and the protection must activate for the speed
     # limit (not the curve) when arriving at the segment.
@@ -911,7 +916,7 @@ class TestSpeedLimitManager(unittest.TestCase):
                              curvature_begin=CURVATURE_RAW_80_KPH, curvature_end=CURVATURE_RAW_80_KPH), position(2, 30),
                 psd_06=speed_attribute(3, 16))
     self.manager.get_speed_limit()
-    self.assertAlmostEqual(self.manager.get_speed_limit_predicative() * CV.MS_TO_KPH, 80)
+    self.assertAlmostEqual(self.manager.get_speed_limit_predicative() * CV.MS_TO_KPH, CURVE_KPH_RAW_39)
     self.assertEqual(self.manager.get_speed_limit_predicative_type(), PSD_TYPE_CURV_SPEED)
 
     # Follow-on segment: curve continues, but PSD speed limit drops to 50.
@@ -919,7 +924,7 @@ class TestSpeedLimitManager(unittest.TestCase):
                             curvature_begin=CURVATURE_RAW_80_KPH, curvature_end=CURVATURE_RAW_80_KPH), position(3, 100),
                 psd_06=speed_attribute(4, 11))
     self.manager.get_speed_limit()
-    # The 50 speed limit wins over the 80 curve cap as the predicative target.
+    # The 50 speed limit wins over the 70 curve cap as the predicative target.
     self.assertAlmostEqual(self.manager.get_speed_limit_predicative() * CV.MS_TO_KPH, 50)
     self.assertEqual(self.manager.get_speed_limit_predicative_type(), PSD_TYPE_SPEED_LIMIT)
 
@@ -1059,3 +1064,84 @@ class TestSpeedLimitAhead(unittest.TestCase):
     self.manager = SpeedLimitManager(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO))
     self.route(self.RAW_90, self.RAW_50)
     self.assertEqual(self.manager.get_speed_limit_ahead(), (0.0, 0.0))
+
+
+class TestRouteAhead(unittest.TestCase):
+  """The car's map ahead for SCC-L: bend segments on the most likely route and the current road's street type, with
+  the car's own predictive settings off (it reads the route, it changes none of the speed outputs)."""
+  BEND_RAW = 40  # ~R 300 m
+
+  def setUp(self):
+    self.manager = SpeedLimitManager(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO), lookahead=True)
+
+  def update(self, psd_04=None, psd_05=None, speed_kph=70):
+    self.manager.update(speed_kph * CV.KPH_TO_MS, psd_04 or {}, psd_05 or {}, {}, {}, False, {})
+
+  def k(self, raw):
+    return self.manager._get_segment_curvature_psd(raw, 0)
+
+  def route(self, remaining=300, current=None, bend=None):
+    self.update(current or segment(2, length=400), position(2, remaining))
+    self.update(bend or segment(3, parent_id=2, length=150, curvature_begin=self.BEND_RAW, curvature_end=self.BEND_RAW),
+                position(2, remaining))
+    self.update(segment(4, parent_id=3, length=400), position(2, remaining))
+    self.update(psd_05=position(2, remaining))
+
+  def test_bend_segments_ahead_with_their_distances(self):
+    self.route()
+    valid, dist, curv, _ = self.manager.get_route_ahead()
+    self.assertTrue(valid)
+    self.assertEqual(dist, [300., 450.])  # straight segments left out
+    self.assertAlmostEqual(curv[0], self.k(self.BEND_RAW))
+    self.assertGreater(curv[0], 1 / 1000.)
+    self.update(psd_05=position(2, 120))  # 180 m on
+    self.assertEqual(self.manager.get_route_ahead()[1], [120., 270.])
+
+  def test_inside_the_current_bend_from_where_the_car_is(self):
+    self.update(segment(2, length=200, curvature_begin=255, curvature_end=self.BEND_RAW), position(2, 50))
+    self.update(psd_05=position(2, 50))
+    valid, dist, curv, _ = self.manager.get_route_ahead()
+    self.assertTrue(valid)
+    self.assertEqual(dist, [0., 50.])
+    self.assertAlmostEqual(curv[0], 0.75 * self.k(self.BEND_RAW))  # 150 of 200 m along its linear profile
+    self.assertAlmostEqual(curv[1], self.k(self.BEND_RAW))
+
+  def test_not_valid_without_a_unique_position(self):
+    self.route()
+    self.update(psd_05=position(2, 250, unique=False))
+    self.assertEqual(self.manager.get_route_ahead()[:3], (False, [], []))
+
+  def test_only_the_likely_branch(self):
+    self.update(segment(2, length=400), position(2, 300))
+    self.update(segment(3, parent_id=2, length=150, curvature_begin=self.BEND_RAW, curvature_end=self.BEND_RAW, likely=False),
+                position(2, 300))
+    self.update(segment(4, parent_id=2, length=400), position(2, 300))
+    self.update(psd_05=position(2, 300))
+    self.assertEqual(self.manager.get_route_ahead()[1], [])  # the bend is on the branch the car will not take
+
+  def test_bounded(self):
+    self.update(segment(2, length=100), position(2, 100))
+    for i in range(3, 40):  # 37 bends of 50 m: past both the distance and the count bound
+      self.update(segment(i, parent_id=i - 1, length=50, curvature_begin=self.BEND_RAW, curvature_end=self.BEND_RAW), position(2, 100))
+    self.update(psd_05=position(2, 100))
+    _, dist, curv, _ = self.manager.get_route_ahead()
+    self.assertLessEqual(len(dist), 2 * slm.ROUTE_AHEAD_SEGMENTS)
+    self.assertEqual(len(dist), len(curv))
+    self.assertTrue(all(d <= slm.ROUTE_AHEAD_M + 50. for d in dist))
+
+  def test_street_type_is_the_legal_town_boundary(self):
+    for category, built_up, want in ((1, 0, slm.STREET_TYPE_URBAN), (3, 1, slm.STREET_TYPE_URBAN), (3, 0, slm.STREET_TYPE_NONURBAN),
+                                     (4, 0, slm.STREET_TYPE_NONURBAN), (5, 0, slm.STREET_TYPE_HIGHWAY), (0, 0, 0)):
+      with self.subTest(category=category, built_up=built_up):
+        self.setUp()
+        seg = segment(2, length=400, street_category=category)
+        seg["PSD_Bebauung"] = built_up
+        self.update(seg, position(2, 300))
+        self.update(psd_05=position(2, 300))
+        self.assertEqual(self.manager.get_route_ahead()[3], want)
+
+  def test_the_speed_outputs_are_untouched(self):
+    self.route()
+    before = (self.manager.get_speed_limit(), self.manager.get_speed_limit_predicative(), self.manager.get_speed_limit_ahead())
+    self.manager.get_route_ahead()
+    self.assertEqual((self.manager.get_speed_limit(), self.manager.get_speed_limit_predicative(), self.manager.get_speed_limit_ahead()), before)

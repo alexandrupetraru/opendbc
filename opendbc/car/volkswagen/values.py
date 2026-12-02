@@ -11,6 +11,15 @@ from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarPa
 from opendbc.car.fw_query_definitions import EcuAddrSubAddr, FwQueryConfig, Request, p16
 from opendbc.car.vin import Vin
 
+# m/s^2: how far an MQB Evo Gen 2 rack is known to follow openpilot. Not a limit: the rack gets openpilot's standard ones
+# (CarControllerParams below). On the owner's Tiguan Mk3 (logs of 23 Nov - 1 Dec 2026, 1.46 h of openpilot steering) it
+# followed every request, up to 2.47 m/s^2, at 93-99 %, and came back from all 4,202 of its once-a-second releases, 99
+# of them at 1.25 m/s^2 or more; nothing above 2.47 has been seen. Another Tiguan Mk3 latched a fault on such a release
+# at 2.6 (NotHassan/opendbc c20472713). From here on openpilot tells the driver to be ready (selfdrived's
+# steer_limit_warning), and planners that choose a bend's speed for this car keep under it with a margin (SCC-L, the
+# predictive curve speeds)
+RACK_TESTED_LATERAL_ACCEL = 2.5
+
 Ecu = structs.CarParams.Ecu
 NetworkLocation = structs.CarParams.NetworkLocation
 TransmissionType = structs.CarParams.TransmissionType

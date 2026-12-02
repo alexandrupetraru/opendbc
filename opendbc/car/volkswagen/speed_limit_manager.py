@@ -24,7 +24,18 @@ STREET_TYPE_HIGHWAY = 3
 SPEED_LIMIT_UNLIMITED_VZE_KPH = 520
 DECELERATION_PREDICATIVE = 0.8
 CURVE_PROFILE_STEP_M = 5.0
-PSD_CURVE_LATERAL_ACCEL = 2.8  # m/s^2
+# The route ahead for a cruise that slows for bends from the car's map (openpilot's SCC-L, stock ACC + ICBM): its bend
+# segments to ROUTE_AHEAD_M on the most likely route. On the owner's drives (2.2 h moving) the car's map showed 197 of
+# 204 real bends (R <= 250 m) 150-400 m before them, placed within -22..+25 m (p10..p90), and 33 of the 661 it showed
+# were driven straight (5 %); its route reached 926 m (median). Its curvature is coarse (VW's 8-bit code saturates near
+# R 66 m): where a bend is, not how sharp a tight one is
+ROUTE_AHEAD_M = 1000.
+ROUTE_AHEAD_SEGMENTS = 16       # bend segments handed on at most
+ROUTE_STRAIGHT_CURVATURE = 1e-4  # 1/m: a segment gentler than this at both ends is straight (R 10 km)
+# m/s^2 a bend from the car's predictive route data is planned at: under how far the MQB Evo Gen 2 rack is known to
+# follow openpilot (values.RACK_TESTED_LATERAL_ACCEL, where openpilot warns the driver), with a margin. A 2025-26
+# Tiguan Mk3 port sized its curve speeds the same (NotHassan/opendbc a4a2c804b)
+PSD_CURVE_LATERAL_ACCEL = 2.2
 VZE_SANITY_MIN_RATIO = 0.30
 SPEED_SEGMENT_PROTECTION_TIME_S = 5.0
 PSD_TYPE_SPEED_LIMIT = 1
@@ -280,6 +291,38 @@ class SpeedLimitManager:
       if output_speed == NOT_SET or protected < (output_speed, output_type):
         output_speed, output_type = protected
     return output_speed, output_type
+
+  def get_route_ahead(self):
+    """(valid, distances m, curvatures 1/m, street type) of the most likely route ahead: each bend segment within
+    ROUTE_AHEAD_M as two entries, its start and end (curvature linear between, as VW sends it, signed: left > 0),
+    straight segments left out; and the current road's street type (STREET_TYPE_URBAN: inside a built-up area, the
+    legal town boundary of the car's map; NONURBAN; HIGHWAY; 0 unknown). Not valid while the car's map has no unique
+    position on its route."""
+    street = self.current_predicative_segment.get("StreetType", NOT_SET)
+    street = street if street in (STREET_TYPE_URBAN, STREET_TYPE_NONURBAN, STREET_TYPE_HIGHWAY) else 0
+    if self._position_ambiguous or not self._current_valid or self._current_key not in self.predicative_segments:
+      return False, [], [], street
+    self._ensure_route_cache()
+    if not self._route:
+      return False, [], [], street
+    current_seg = self.predicative_segments[self._route[0]]
+    progress = max(0.0, current_seg.length - self._current_remaining)
+    distances, curvatures = [], []
+    for index, key in enumerate(self._route):
+      seg = self.predicative_segments[key]
+      start = -progress if index == 0 else current_seg.length + self._route_distance_to_start[key] - progress
+      if start > ROUTE_AHEAD_M or len(distances) >= 2 * ROUTE_AHEAD_SEGMENTS:
+        break
+      end = start + seg.length
+      k_begin, k_end = seg.curvature_begin, seg.curvature_end
+      if end <= 0.0 or max(abs(k_begin), abs(k_end)) < ROUTE_STRAIGHT_CURVATURE:
+        continue
+      if start < 0.0:  # the part of the current segment still ahead
+        k_begin += (k_end - k_begin) * (-start / seg.length) if seg.length > 0.0 else 0.0
+        start = 0.0
+      distances += [start, end]
+      curvatures += [k_begin, k_end]
+    return True, distances, curvatures, street
 
   def get_speed_limit_ahead(self):
     """(m/s, m): the most demanding lower speed limit within LOOKAHEAD_M on the most likely route, or (0, 0)."""

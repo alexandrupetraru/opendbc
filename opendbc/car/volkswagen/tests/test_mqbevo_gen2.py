@@ -893,5 +893,194 @@ class TestHcaStart(unittest.TestCase):
     assert all(abs(curvature - self.MEASURED) > 2 * 6.7e-6 for _, curvature in later)
 
 
+class TestGen2RackLimits(unittest.TestCase):
+  """The Gen 2 rack gets openpilot's standard curvature limits, uncapped: on the owner's car it followed every request
+  (up to 2.47 m/s^2) and recovered from all of its once-a-second releases, 99 of them under load. Past
+  RACK_TESTED_LATERAL_ACCEL openpilot warns instead (selfdrived's steer_limit_warning)."""
+
+  @staticmethod
+  def _ccp(platform):
+    from opendbc.car.volkswagen.values import CarControllerParams
+    CP, _, _ = _gen2_car_params(platform)
+    return CarControllerParams(CP)
+
+  def test_gen2_has_the_standard_limits(self):
+    from opendbc.car.lateral import MAX_LATERAL_ACCEL
+    for platform in (*GEN2_PLATFORMS, CAR.VOLKSWAGEN_GOLF_MK8, CAR.VOLKSWAGEN_ID4_MK1):
+      assert self._ccp(platform).CURVATURE_LIMITS.MAX_LATERAL_ACCEL == MAX_LATERAL_ACCEL, platform
+
+  def test_tested_limit(self):
+    from opendbc.car.lateral import MAX_LATERAL_ACCEL
+    from opendbc.car.volkswagen.values import RACK_TESTED_LATERAL_ACCEL
+    assert RACK_TESTED_LATERAL_ACCEL == 2.5
+    assert RACK_TESTED_LATERAL_ACCEL < MAX_LATERAL_ACCEL  # a warning inside what openpilot may ask, not a limit
+
+  def test_carcontroller_sends_the_whole_request(self):
+    """End to end: a CarController for the Tiguan, engaged at 50 km/h on a request of 3.0 m/s^2, sends all of it in
+    HCA_03: nothing in opendbc holds it at the tested limit, only openpilot's standard one does."""
+    from opendbc.can import CANParser
+    from opendbc.car.volkswagen.carcontroller import CarController
+    from opendbc.car.lateral import MAX_LATERAL_ACCEL
+    from opendbc.car.volkswagen.values import RACK_TESTED_LATERAL_ACCEL
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = CarState(CP, CP_SP, CP_IC)
+    presets = {
+      "QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))},
+      "Motor_51": {"TSK_Status": 3},
+      "Motor_54": {"Engine_On": 1},
+      "Airbag_02": {"AB_Gurtschloss_FA": 3},
+    }
+    seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+    CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+    v = 50 / 3.6
+    CS.out.vEgo = CS.out.vEgoRaw = v
+    CS.out_ic.steeringCurvature = 0.
+    controller = CarController(DBC[CP.carFingerprint], CP, CP_SP, CP_IC)
+    parser = CANParser(DBC[CP.carFingerprint][Bus.pt], [("HCA_03", 0)], 0)
+    sent_max = 0.
+    for frame in range(1000):
+      controller.frame = frame
+      # the rack follows what was sent and the car turns as the rack does: no rack-vs-car correction
+      CC = structs.CarControl.new_message(latActive=True, enabled=True, currentCurvature=controller.apply_curvature_last)
+      CC.actuators.curvature = 3.0 / v ** 2
+      CC = CC.as_reader()  # what card hands the controller
+      _, sends = controller.update(CC, structs.CarControlSP(), structs.CarControlIC(), CS, frame * 10 ** 7)
+      for addr, dat, bus in sends:
+        if addr == parser.dbc.name_to_msg["HCA_03"].address:
+          parser.update([(frame * 10 ** 7, [(addr, dat, bus)])])
+          sent_max = max(sent_max, abs(parser.vl["HCA_03"]["Curvature"]))
+      CS.out_ic.steeringCurvature = controller.apply_curvature_last
+    # exactly the request: past the tested limit, under openpilot's standard one
+    assert abs(sent_max * v ** 2 - 3.0) < 0.02, sent_max * v ** 2  # CAN resolution
+    assert sent_max * v ** 2 > RACK_TESTED_LATERAL_ACCEL + 0.4 and sent_max * v ** 2 < MAX_LATERAL_ACCEL
+
+
+class TestGen2GearAtBoot(unittest.TestCase):
+  """Before the gear message's first frame the parser's default (0, no gear) reads as park on Gen 2; from the first
+  frame on, the car's value is reported as it is (an out-of-table value is unknown, never a held gear)."""
+
+  def _gear(self, CS, value, received):
+    presets = {
+      "QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))},
+      "Motor_51": {"TSK_Status": 2},
+      "Motor_54": {"Engine_On": 1},
+      "Airbag_02": {"AB_Gurtschloss_FA": 3},
+      "Gateway_73": {"GE_Fahrstufe": value},
+      "Getriebe_11": {"GE_Fahrstufe": value},
+    }
+    seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+    parsers = {bus: _RecordingParser(seen[bus], presets) for bus in seen}
+    stamp = 10 ** 9 if received else 0
+    parsers[Bus.pt].ts_nanos = {"Gateway_73": {"GE_Fahrstufe": stamp}, "Getriebe_11": {"GE_Fahrstufe": stamp}}
+    ret, _, _ = CS.update(parsers)
+    return ret.gearShifter
+
+  @staticmethod
+  def _tiguan():
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x3DC] = 8  # Gateway_73: the gear comes from it (ALT_GEAR), as on the owner's car
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, fingerprint=fingerprint)
+    assert CP.flags & VolkswagenFlags.ALT_GEAR
+    return CarState(CP, CP_SP, CP_IC)
+
+  def test_before_the_first_gear_frame_is_park(self):
+    GearShifter = structs.CarState.GearShifter
+    CS = self._tiguan()
+    assert self._gear(CS, 0, received=False) == GearShifter.park
+    assert self._gear(CS, 8, received=True) == GearShifter.drive
+
+  def test_the_cars_own_values_are_never_held(self):
+    GearShifter = structs.CarState.GearShifter
+    CS = self._tiguan()
+    assert self._gear(CS, 8, received=True) == GearShifter.drive
+    for raw in (0, 1, 15):  # Zwischenstellung, Init, Fehler: sent by the car, reported as they are
+      assert self._gear(CS, raw, received=True) == GearShifter.unknown, raw
+    assert self._gear(CS, 6, received=True) == GearShifter.reverse
+
+  def test_other_platforms_unchanged(self):
+    GearShifter = structs.CarState.GearShifter
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_GOLF_MK8)
+    CS = CarState(CP, CP_SP, CP_IC)
+    assert self._gear(CS, 0, received=False) == GearShifter.unknown
+
+
+class TestGen2ControllerAgainstThePanda(unittest.TestCase):
+  """The Tiguan's CarController engaging in turns up to 3.4 m/s^2, every HCA_03 frame through the panda's own safety
+  code (MQB Evo Gen 2): at most the two start frames refused (carcontroller.HCA_SYNC_FRAMES), never a run of them, also
+  with the wheel already turning when lateral resumes, as fast as a driver turns in (up to 3 m/s^2 per s, held 0.3 s).
+
+  Known limit, kept as is: with the wheel turning faster than ~4-5 m/s^3 while openpilot's reading of it is 20-40 ms
+  old, the ramp can start from a value the panda refused and stay refused until the target meets the wheel (seen in a
+  review sweep; on the owner's car the rack moved that fast 0.00-0.15 % of the time, and 55 engagements on the installed
+  build had at most one refused frame each). The rack then simply stays READY under the driver's hands; on an older
+  build up to 148 refused frames in one engagement never faulted it (route 94)."""
+  DT_STEP = 0.02
+
+  def _refused(self, v, a_meas, rate, lag, target_a, steps=50, pre_steps=0, move_steps=None):
+    from opendbc.safety.tests.libsafety import libsafety_py
+    from opendbc.safety.tests.test_volkswagen_meb import TestVolkswagenMqbEvoGen2StockSafety
+    saf = TestVolkswagenMqbEvoGen2StockSafety()
+    saf.setUp()
+    saf._reset_speed_measurement(v)
+    saf.safety.set_controls_allowed(True)
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CI = CarInterface(CP, CP_SP, CP_IC)
+    M = a_meas / v ** 2
+    hist, refused, now = [], 0, 0
+    for step in range(10 + steps):
+      lat = step >= 10
+      k = step - 10 + pre_steps  # the wheel turns from pre_steps before lateral resumes, for move_steps (or for good)
+      k = max(k, 0) if move_steps is None else min(max(k, 0), move_steps)
+      m = max(M + rate * self.DT_STEP * k, 0.)
+      hist.append(m)
+      m_op = hist[max(0, len(hist) - 1 - lag)]  # openpilot's reading, lag samples old
+      saf._rx(saf._curvature_meas_msg(m))
+      CC = structs.CarControl.new_message(enabled=lat, latActive=lat, currentCurvature=m_op)
+      CC.actuators.curvature = target_a / v ** 2
+      CC = CC.as_reader()
+      for _ in range(2):
+        CI.update([])
+        CS = CI.CS
+        CS.out.vEgo = CS.out.vEgoRaw = v
+        CS.out_ic.steeringCurvature = m_op
+        _, sends = CI.CC.update(CC, structs.CarControlSP(), structs.CarControlIC(), CS, now)
+        now += 10 ** 7
+        for addr, dat, bus in sends:
+          if addr == 0x303 and bus == 0:
+            saf.safety.set_timer(int(now / 1000))
+            ok = saf.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+            refused += int(lat and not ok)
+            saf.safety.set_controls_allowed(True)
+    return refused
+
+  def test_engaging_in_turns(self):
+    try:
+      self._refused(30 / 3.6, 2.0, 0., 0, 0., steps=2)
+    except (ImportError, OSError) as e:  # libsafety cannot be built or loaded here (the comma's clang has no sanitizer runtime)
+      raise unittest.SkipTest(f"libsafety unavailable: {e}") from e
+    for v_kph in (20., 30., 50.):
+      for a_meas in (2.0, 3.0, 3.4):
+        for lag in (0, 2):
+          for rate in (-0.05, 0., 0.05):
+            for target_a in (0., a_meas):
+              args = (v_kph / 3.6, a_meas, rate, lag, target_a)
+              assert self._refused(*args) <= 2, args
+
+  def test_engaging_while_the_driver_turns_in(self):
+    try:
+      self._refused(30 / 3.6, 2.0, 0., 0, 0., steps=2)
+    except (ImportError, OSError) as e:
+      raise unittest.SkipTest(f"libsafety unavailable: {e}") from e
+    for v_kph in (20., 30., 50., 80.):
+      v = v_kph / 3.6
+      for jerk in (-3., -1.5, 1.5, 3.):  # m/s^2 per s of lateral acceleration, the driver's hands
+        for lag in (0, 1, 2):
+          for target_a in (0., 1.5):
+            for a_meas in (0.5, 2.0):
+              args = (v, a_meas, jerk / v ** 2, lag, target_a)
+              n = self._refused(*args, pre_steps=5, move_steps=15)
+              assert n <= 2, (v_kph, a_meas, jerk, lag, target_a, n)
+
+
 if __name__ == "__main__":
   unittest.main()

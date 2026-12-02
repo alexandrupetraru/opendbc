@@ -313,10 +313,14 @@ class CarState(CarStateBase, MadsCarState):
     ret.yawRate = -pt_cp.vl["ESC_50"]["Yaw_Rate"] * (1, -1)[int(pt_cp.vl["ESC_50"]["Yaw_Rate_Sign"])] * CV.DEG_TO_RAD
     
     # Update gear and/or clutch position data.
-    if self.CP.flags & VolkswagenFlags.ALT_GEAR:
-      ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Gateway_73"]["GE_Fahrstufe"], None)) # (candidate for all plattforms MEB and MQB evo)
-    else:
-      ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Getriebe_11"]["GE_Fahrstufe"], None))
+    gear_msg = "Gateway_73" if self.CP.flags & VolkswagenFlags.ALT_GEAR else "Getriebe_11"
+    ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl[gear_msg]["GE_Fahrstufe"], None)) # (Gateway_73: candidate for all plattforms MEB and MQB evo)
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2 and ret.gearShifter == GearShifter.unknown and \
+       getattr(pt_cp, "ts_nanos", {}).get(gear_msg, {}).get("GE_Fahrstufe", 1) == 0:
+      # Before the gear message's first frame the parser holds its default, 0, which is no gear: on the owner's car an
+      # unknown gear for card's first 1-5 frames at every start, never later (5 starts, 180 segments). Read as park until
+      # the car has said anything; from its first frame on, whatever it sends is reported as it is
+      ret.gearShifter = GearShifter.park
     drive_mode = ret.gearShifter == GearShifter.drive
     
     hca_status = self.CCP.hca_status_values.get(pt_cp.vl["QFK_01"]["LatCon_HCA_Status"])
@@ -468,6 +472,9 @@ class CarState(CarStateBase, MadsCarState):
 
     ret_sp.speedLimit = ret_ic.cruiseSpeedLimit
     ret_sp.speedLimitAhead, ret_sp.speedLimitAheadDistance = self.speed_limit_mgr.get_speed_limit_ahead()
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:  # the car's map for SCC-L's bends and town stops
+      ret_sp.routeAheadValid, ret_sp.routeCurvatureDist, ret_sp.routeCurvature, ret_sp.streetType = \
+        self.speed_limit_mgr.get_route_ahead()
     
     # Update button states for turn signals and ACC controls, capture all ACC button state/config for passthrough
     # turn signal effect

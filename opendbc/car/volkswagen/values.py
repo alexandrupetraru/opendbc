@@ -260,6 +260,8 @@ class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   ALT_CRC_VARIANT_1 = 2
   DISABLE_RADAR = 8
+  # Experimental legacy ACC_06/ACC_07 pair (separate TX allowlist in the panda safety)
+  LEGACY_ACC = 16
 
 
 class VolkswagenFlags(IntFlag):

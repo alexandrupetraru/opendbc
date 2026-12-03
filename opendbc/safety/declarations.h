@@ -418,6 +418,7 @@ typedef struct {
   bool volkswagen_meb_alt_crc;
   bool volkswagen_alt_crc_variant_1;  // infiniteCable2: MEB / MQB Evo Gen 2 CRC over fewer bytes
   bool volkswagen_disable_radar;      // infiniteCable2: openpilot longitudinal with the radar disabled
+  bool volkswagen_legacy_acc;         // experimental: legacy ACC_06/ACC_07 instead of ACC_18
 
   // sunnypilot
   uint16_t current_safety_param_sp;

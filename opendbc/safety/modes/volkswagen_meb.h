@@ -56,6 +56,15 @@
 #define VW_MEB_LONG_TX_MSGS                                                            \
   {MSG_HCA_03, 0, 24, .check_relay = true},                                            \
   {MSG_ACC_19, 0, 48, .check_relay = true}, {MSG_ACC_18, 0, 32, .check_relay = true},  \
+  {MSG_EA_01, 0, 8, .check_relay = false}, {MSG_EA_02, 0, 8, .check_relay = true},     \
+  {MSG_KLR_01, 0, 8, .check_relay = false}, {MSG_KLR_01, 2, 8, .check_relay = true},   \
+  {MSG_LDW_02, 0, 8, .check_relay = true}, {MSG_TA_01, 0, 8, .check_relay = true},     \
+
+// Experimental legacy pair: same as the long-with-radar list, plus the classic ACC_06/07.
+// Only selected by the LEGACY_ACC safety flag; the normal long list stays untouched.
+#define VW_MEB_LEGACY_LONG_TX_MSGS                                                     \
+  {MSG_HCA_03, 0, 24, .check_relay = true},                                            \
+  {MSG_ACC_19, 0, 48, .check_relay = true}, {MSG_ACC_18, 0, 32, .check_relay = true},  \
   {MSG_ACC_06, 0, 8, .check_relay = true}, {MSG_ACC_07, 0, 8, .check_relay = true},    \
   {MSG_EA_01, 0, 8, .check_relay = false}, {MSG_EA_02, 0, 8, .check_relay = true},     \
   {MSG_KLR_01, 0, 8, .check_relay = false}, {MSG_KLR_01, 2, 8, .check_relay = true},   \
@@ -142,6 +151,10 @@ static safety_config volkswagen_meb_init(uint16_t param) {
     VW_MEB_LONG_TX_MSGS
   };
 
+  static const CanMsg VOLKSWAGEN_MEB_LEGACY_LONG_TX_MSGS[] = {
+    VW_MEB_LEGACY_LONG_TX_MSGS
+  };
+
   static const CanMsg VOLKSWAGEN_MEB_LONG_NO_RADAR_TX_MSGS[] = {
     VW_MEB_LONG_TX_MSGS
     VW_MEB_RADAR_TX_MSGS
@@ -174,17 +187,22 @@ static safety_config volkswagen_meb_init(uint16_t param) {
   safety.volkswagen_stock_aeb = false;
   safety_setup.volkswagen_alt_crc_variant_1 = GET_FLAG(param, FLAG_VOLKSWAGEN_ALT_CRC_VARIANT_1);
   safety_setup.volkswagen_disable_radar = false;
+  safety_setup.volkswagen_legacy_acc = false;
 
 #ifdef ALLOW_DEBUG
   const uint16_t FLAG_VOLKSWAGEN_DISABLE_RADAR = 8;
+  const uint16_t FLAG_VOLKSWAGEN_LEGACY_ACC = 16;
   safety_setup.volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL);
   safety_setup.volkswagen_disable_radar = GET_FLAG(param, FLAG_VOLKSWAGEN_DISABLE_RADAR);
+  safety_setup.volkswagen_legacy_acc = GET_FLAG(param, FLAG_VOLKSWAGEN_LEGACY_ACC);
 #endif
 
   safety_config ret;
 
   if (safety_setup.volkswagen_longitudinal) {
-    if (safety_setup.volkswagen_disable_radar) {
+    if (safety_setup.volkswagen_legacy_acc) {
+      SET_TX_MSGS(VOLKSWAGEN_MEB_LEGACY_LONG_TX_MSGS, ret);
+    } else if (safety_setup.volkswagen_disable_radar) {
       SET_TX_MSGS(VOLKSWAGEN_MEB_LONG_NO_RADAR_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(VOLKSWAGEN_MEB_LONG_TX_MSGS, ret);

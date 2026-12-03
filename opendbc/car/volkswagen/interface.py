@@ -67,6 +67,9 @@ class CarInterface(CarInterfaceBase):
       if ret.networkLocation == NetworkLocation.gateway:
         ret.radarUnavailable = 0x24F not in fingerprint[0] # Strukturen_01
 
+      if ret.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC:
+        safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LEGACY_ACC.value
+
       if ret.flags & (VolkswagenFlags.MQB_EVO_GEN2_RADAR_SPLITTER |
                       VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF |
                       VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC):

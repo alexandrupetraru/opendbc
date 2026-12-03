@@ -143,12 +143,21 @@ class TestGen2RadarSplitter(unittest.TestCase):
 
   def test_legacy_acc_platform_keeps_radar_and_allows_long(self):
     CP, _, _ = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3_LEGACY_ACC, alpha_long=True)
-    self.assertEqual(CP.networkLocation, NetworkLocation.gateway)
+    # Camera harness: car/radar side of the relay is bus 0, camera side is bus 2. The radar's ACC_18
+    # is on bus 0, so it is read from pt and the car must not be put in DISABLE_RADAR.
+    self.assertEqual(CP.networkLocation, NetworkLocation.fwdCamera)
     self.assertFalse(CP.flags & VolkswagenFlags.DISABLE_RADAR)
     self.assertFalse(CP.radarUnavailable)
     self.assertTrue(CP.alphaLongitudinalAvailable)
     self.assertTrue(CP.openpilotLongitudinalControl)
     self.assertTrue(CP.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC)
+    self.assertEqual(CanBus(CP).pt, 0)
+    self.assertEqual(CanBus(CP).ext, 0)
+
+    sc = CP.safetyConfigs[0]
+    self.assertFalse(sc.safetyParam & VolkswagenSafetyFlags.DISABLE_RADAR)
+    self.assertTrue(sc.safetyParam & VolkswagenSafetyFlags.LONG_CONTROL)
+    self.assertTrue(sc.safetyParam & VolkswagenSafetyFlags.LEGACY_ACC)
 
 
 class TestGen2Dbc(unittest.TestCase):

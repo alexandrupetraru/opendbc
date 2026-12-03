@@ -27,6 +27,8 @@ MSG_Motor_51   = 0x10B
 MSG_GRA_ACC_01 = 0x12B
 MSG_QFK_01     = 0x13D
 MSG_ACC_18     = 0x14D
+MSG_ACC_06     = 0x122
+MSG_ACC_07     = 0x12E
 MSG_KLR_01     = 0x25D
 MSG_TA_01      = 0x26B
 MSG_ACC_19     = 0x300
@@ -492,15 +494,78 @@ class TestVolkswagenMqbEvoGen2LegacySafety(TestVolkswagenMebLongSafety):
   SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
   SAFETY_PARAM = (VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.ALT_CRC_VARIANT_1 |
                   VolkswagenSafetyFlags.LEGACY_ACC)
-  TX_MSGS = TestVolkswagenMebLongSafety.TX_MSGS + [[0x122, 0], [0x12E, 0]]
+  TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0], [MSG_TA_01, 0],
+             [MSG_EA_01, 0], [MSG_EA_02, 0], [MSG_KLR_01, 0], [MSG_KLR_01, 2],
+             [0x122, 0], [0x12E, 0]]
   FWD_BLACKLISTED_ADDRS = {
     0: [MSG_KLR_01],
-    2: [MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_MEB_ACC_01, MSG_ACC_18, MSG_TA_01, 0x122, 0x12E],
+    2: [MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_TA_01],
   }
   RELAY_MALFUNCTION_ADDRS = {
-    0: (MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_TA_01, MSG_MEB_ACC_01, MSG_ACC_18, 0x122, 0x12E),
+    0: (MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_TA_01),
     2: (MSG_KLR_01,),
   }
+
+  def _aeb_msg(self, active, counter=0):
+    values = {"AEB_Active": active, "COUNTER": counter}
+    return self.packer.make_can_msg_safety("AWV_03", 0, values)
+
+  @staticmethod
+  def _legacy_accel_msg(accel, addr=MSG_ACC_06, secondary_accel=3020):
+    # ACC_06/07 carry the requested acceleration in mm/s^2, offset-encoded like ACC_18:
+    # raw = (accel + 7220) / 5. ACC_07's secondary word must always be the inactive 3020.
+    dat = bytearray(8)
+    raw = (accel + 7220) // 5
+    if addr == MSG_ACC_06:
+      dat[3] = raw & 0xFF
+      dat[4] = (raw >> 8) & 0xFF
+    else:
+      dat[4] = (secondary_accel + 4600) // 30
+      word = raw << 5
+      dat[6] = word & 0xFF
+      dat[7] = (word >> 8) & 0xFF
+    return common.libsafety_py.make_CANPacket(addr, 0, bytes(dat))
+
+  def test_accel_safety_check(self):
+    # ACC_06/07 encode acceleration in 5 mm/s^2 steps; use values that survive the encoding.
+    for controls_allowed in (True, False):
+      for accel in (-3500, -3505, 0, 2000, 2005, 3010, 3015):
+        self.safety.set_controls_allowed(controls_allowed)
+        is_inactive = accel == 3010
+        send = is_inactive or (controls_allowed and -3500 <= accel <= 2000)
+        self.assertEqual(send, self._tx(self._legacy_accel_msg(accel)), (controls_allowed, accel))
+        self.assertEqual(send, self._tx(self._legacy_accel_msg(accel, MSG_ACC_07)), (controls_allowed, accel))
+
+  def test_accel_override(self):
+    for gas_pressed in (False, True):
+      self.safety.set_controls_allowed(True)
+      self.safety.set_gas_pressed_prev(gas_pressed)
+      self.assertTrue(self._tx(self._legacy_accel_msg(0)))
+      self.assertEqual(not gas_pressed, self._tx(self._legacy_accel_msg(2000)))
+
+      self.safety.set_controls_allowed(False)
+      self.assertFalse(self._tx(self._legacy_accel_msg(0)))
+      self.assertTrue(self._tx(self._legacy_accel_msg(3010)))
+
+  def test_stock_aeb_blocks_longitudinal(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=0)))
+    self.assertTrue(self._tx(self._legacy_accel_msg(2000)))
+
+    self.assertTrue(self._rx(self._aeb_msg(True, counter=1)))
+    self.assertFalse(self._tx(self._legacy_accel_msg(2000)))
+    self.assertFalse(self._tx(self._legacy_accel_msg(0)))
+    self.assertTrue(self._tx(self._legacy_accel_msg(3010)))
+
+  # ACC_06/07 have no hold type, drive-off/hold bits, or ACC status word; those checks are ACC_18-only.
+  def test_hold_type_safety_check(self):
+    pass
+
+  def test_drive_off_and_hold_request_safety_check(self):
+    pass
+
+  def test_acc_status_safety_check(self):
+    pass
 
 # ZAS_Kl_15=1
 class TestVolkswagenMebIgnition(common.CanIgnitionSafetyTest):

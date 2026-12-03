@@ -69,10 +69,14 @@ class CarInterface(CarInterfaceBase):
 
       if ret.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC:
         safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LEGACY_ACC.value
+        # Camera harness: the car/radar side of the relay is bus 0, so ACC_18/AWV_03 are read on pt.
+        # Keep the stock camera-harness bus layout but do not set DISABLE_RADAR; the radar stays alive
+        # and the panda safety legacy flag sends the classic ACC_06/07 pair instead of ACC_18.
+        ret.networkLocation = NetworkLocation.fwdCamera
+        ret.radarUnavailable = False
 
       if ret.flags & (VolkswagenFlags.MQB_EVO_GEN2_RADAR_SPLITTER |
-                      VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF |
-                      VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC):
+                      VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF):
         # Radar splitter, or radar ACC coded off (Front Assist/AEB kept): the real radar's ACC output
         # is absent/blocked on the gateway side, so the bus layout matches a gateway harness. Do not
         # set DISABLE_RADAR; the panda safety already supports long with the radar alive.
@@ -111,7 +115,7 @@ class CarInterface(CarInterfaceBase):
       if 0x12DD54A7 in fingerprint[2]:  # VZE_04
         ret.flags |= VolkswagenFlags.STOCK_VZE_PRESENT.value
 
-      if ret.networkLocation == NetworkLocation.fwdCamera:
+      if ret.networkLocation == NetworkLocation.fwdCamera and not (ret.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC):
         ret.flags |= VolkswagenFlags.DISABLE_RADAR.value
         safety_configs[0].safetyParam |= VolkswagenSafetyFlags.DISABLE_RADAR.value
 
@@ -177,7 +181,9 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelay = 0.3
       ret.radarDelay = 0.15
 
-    ret.alphaLongitudinalAvailable = ret.networkLocation == NetworkLocation.gateway or docs or bool(ret.flags & VolkswagenFlags.DISABLE_RADAR)
+    ret.alphaLongitudinalAvailable = (ret.networkLocation == NetworkLocation.gateway or docs or
+                                       bool(ret.flags & VolkswagenFlags.DISABLE_RADAR) or
+                                       bool(ret.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC))
     if alpha_long and ret.alphaLongitudinalAvailable:
       # Proof-of-concept, prep for E2E only. No radar points available. Panda ALLOW_DEBUG firmware required.
       ret.openpilotLongitudinalControl = True

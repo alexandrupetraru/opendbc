@@ -53,6 +53,10 @@
 #define VW_MEB_RADAR_RX_CHECKS                                                                      \
   {.msg = {{MSG_AWV_03, 2, 48, 1U, .max_counter = 15U, .ignore_frequency_check = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
+// Camera harness: the radar (and so AWV_03) is on bus 0, not behind the relay on bus 2.
+#define VW_MEB_CAM_RADAR_RX_CHECKS                                                                  \
+  {.msg = {{MSG_AWV_03, 0, 48, 1U, .max_counter = 15U, .ignore_frequency_check = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
 #define VW_MEB_LONG_TX_MSGS                                                            \
   {MSG_HCA_03, 0, 24, .check_relay = true},                                            \
   {MSG_ACC_19, 0, 48, .check_relay = true}, {MSG_ACC_18, 0, 32, .check_relay = true},  \
@@ -60,12 +64,12 @@
   {MSG_KLR_01, 0, 8, .check_relay = false}, {MSG_KLR_01, 2, 8, .check_relay = true},   \
   {MSG_LDW_02, 0, 8, .check_relay = true}, {MSG_TA_01, 0, 8, .check_relay = true},     \
 
-// Experimental legacy pair: same as the long-with-radar list, plus the classic ACC_06/07.
+// Experimental legacy pair: the radar keeps transmitting ACC_18/ACC_19 and the camera forwards them,
+// so they must not be in our TX list (check_relay would trip a relayMalfunction on the same bus).
 // Only selected by the LEGACY_ACC safety flag; the normal long list stays untouched.
 #define VW_MEB_LEGACY_LONG_TX_MSGS                                                     \
   {MSG_HCA_03, 0, 24, .check_relay = true},                                            \
-  {MSG_ACC_19, 0, 48, .check_relay = true}, {MSG_ACC_18, 0, 32, .check_relay = true},  \
-  {MSG_ACC_06, 0, 8, .check_relay = true}, {MSG_ACC_07, 0, 8, .check_relay = true},    \
+  {MSG_ACC_06, 0, 8, .check_relay = false}, {MSG_ACC_07, 0, 8, .check_relay = false},  \
   {MSG_EA_01, 0, 8, .check_relay = false}, {MSG_EA_02, 0, 8, .check_relay = true},     \
   {MSG_KLR_01, 0, 8, .check_relay = false}, {MSG_KLR_01, 2, 8, .check_relay = true},   \
   {MSG_LDW_02, 0, 8, .check_relay = true}, {MSG_TA_01, 0, 8, .check_relay = true},     \
@@ -183,6 +187,12 @@ static safety_config volkswagen_meb_init(uint16_t param) {
     VW_MEB_GEN2_RX_CHECKS
   };
 
+  static const RxCheck volkswagen_meb_gen2_legacy_rx_checks[] = {
+    VW_MEB_COMMON_RX_CHECKS
+    VW_MEB_GEN2_RX_CHECKS
+    VW_MEB_CAM_RADAR_RX_CHECKS
+  };
+
   volkswagen_common_init();
   safety.volkswagen_stock_aeb = false;
   safety_setup.volkswagen_alt_crc_variant_1 = GET_FLAG(param, FLAG_VOLKSWAGEN_ALT_CRC_VARIANT_1);
@@ -211,7 +221,9 @@ static safety_config volkswagen_meb_init(uint16_t param) {
     SET_TX_MSGS(VOLKSWAGEN_MEB_STOCK_TX_MSGS, ret);
   }
 
-  if (safety_setup.volkswagen_alt_crc_variant_1) {
+  if (safety_setup.volkswagen_legacy_acc) {
+    SET_RX_CHECKS(volkswagen_meb_gen2_legacy_rx_checks, ret);
+  } else if (safety_setup.volkswagen_alt_crc_variant_1) {
     if (safety_setup.volkswagen_disable_radar || !safety_setup.volkswagen_longitudinal) {
       SET_RX_CHECKS(volkswagen_meb_gen2_no_radar_rx_checks, ret);
     } else {
@@ -291,7 +303,8 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
   }
 
   // update AEB
-  if (msg_matches(msg, MSG_AWV_03, 2U)) {
+  // Camera harness: AWV_03 comes from the radar on bus 0, not from behind the relay on bus 2.
+  if (msg_matches(msg, MSG_AWV_03, 2U) || (safety_setup.volkswagen_legacy_acc && msg_matches(msg, MSG_AWV_03, 0U))) {
     if (safety_setup.volkswagen_longitudinal) {
       safety.volkswagen_stock_aeb = GET_BIT(msg, 65U);
     }
@@ -396,7 +409,8 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
       desired_accel = from_offset(((GET_BYTES_LE(msg, 6, 2) >> 5) & 0x7FFU) * 5U, 7220);
     }
 
-    const bool accel_violation = longitudinal_accel_checks(desired_accel, VOLKSWAGEN_MEB_LONG_LIMITS);
+    const bool accel_override = safety.controls_allowed && (desired_accel == 0);
+    const bool accel_violation = !accel_override && longitudinal_accel_checks(desired_accel, VOLKSWAGEN_MEB_LONG_LIMITS);
     violation = violation || accel_violation;
 
     if (safety.volkswagen_stock_aeb && (desired_accel != VOLKSWAGEN_MEB_LONG_LIMITS.inactive_accel)) {

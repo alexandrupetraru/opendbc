@@ -487,15 +487,19 @@ class TestVolkswagenMqbEvoLongSafety(TestVolkswagenMebLongSafety):
 
 
 # Experimental: MQBevo Gen 2 long with the legacy ACC_06/ACC_07 pair.
-@unittest.skip("legacy ACC relay/fwd-hook safety not validated; do not select the Legacy ACC platform")
 class TestVolkswagenMqbEvoGen2LegacySafety(TestVolkswagenMebLongSafety):
   DBC = "vw_mqbevo_2024_generated"
   SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
   SAFETY_PARAM = (VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.ALT_CRC_VARIANT_1 |
                   VolkswagenSafetyFlags.LEGACY_ACC)
+  TX_MSGS = TestVolkswagenMebLongSafety.TX_MSGS + [[0x122, 0], [0x12E, 0]]
+  FWD_BLACKLISTED_ADDRS = {
+    0: [MSG_KLR_01],
+    2: [MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_MEB_ACC_01, MSG_ACC_18, MSG_TA_01, 0x122, 0x12E],
+  }
   RELAY_MALFUNCTION_ADDRS = {
     0: (MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_TA_01, MSG_MEB_ACC_01, MSG_ACC_18, 0x122, 0x12E),
-    2: (MSG_KLR_01, 0x122, 0x12E),
+    2: (MSG_KLR_01,),
   }
 
 # ZAS_Kl_15=1

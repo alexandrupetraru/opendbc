@@ -382,7 +382,11 @@ class CarState(CarStateBase, MadsCarState):
     ret.stockFcw = bool(ext_cp.vl["AWV_03"]["FCW_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False # currently most plausible candidate
     ret.stockAeb = bool(ext_cp.vl["AWV_03"]["AEB_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False
 
-    self.acc_type = ext_cp.vl["ACC_18"]["ACC_Typ"] if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else 2 # 2: acc stop and go
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF:
+      # The radar's ACC function is coded off (Front Assist/AEB kept), so ACC_18 is not on the bus.
+      self.acc_type = 2  # 2: acc stop and go
+    else:
+      self.acc_type = ext_cp.vl["ACC_18"]["ACC_Typ"] if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else 2
     if self.CP.flags & VolkswagenFlags.MQB_EVO:
       # MQB Evo Gen 2 (the 2024 DBC: Tiguan Mk3, A3 Mk4) lays ESC_50 out like MEB, a 2-bit motion state where
       # Gen 1 has a standstill bit: reading "Standstill" there raised on every frame

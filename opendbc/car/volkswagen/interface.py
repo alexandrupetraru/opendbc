@@ -66,7 +66,16 @@ class CarInterface(CarInterfaceBase):
 
       if ret.networkLocation == NetworkLocation.gateway:
         ret.radarUnavailable = 0x24F not in fingerprint[0] # Strukturen_01
-        
+
+      if ret.flags & (VolkswagenFlags.MQB_EVO_GEN2_RADAR_SPLITTER |
+                      VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF |
+                      VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC):
+        # Radar splitter, or radar ACC coded off (Front Assist/AEB kept): the real radar's ACC output
+        # is absent/blocked on the gateway side, so the bus layout matches a gateway harness. Do not
+        # set DISABLE_RADAR; the panda safety already supports long with the radar alive.
+        ret.networkLocation = NetworkLocation.gateway
+        ret.radarUnavailable = False
+
       if 0x30B in fingerprint[0]:  # Kombi_01
         ret.flags |= VolkswagenFlags.KOMBI_PRESENT.value
 

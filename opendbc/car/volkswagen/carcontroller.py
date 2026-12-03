@@ -212,14 +212,23 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
           self.long_limit_control.update(self.meb_long_state.acc_enabled, CS.out.vEgoRaw, hud_control.setSpeed,
                                          CC_IC.hudLeadDistance, hud_control.leadVisible, critical_state)
 
-        can_sends.extend(self.CCS.create_acc_accel_control(self.packer_pt, self.CAN.pt, self.CP, CS.acc_type,
-                                                           self.meb_long_state.acc_enabled,
-                                                           self.long_jerk_control.get_jerk_up() if CC_IC.longComfortMode else self.CCP.JERK_LIMIT,
-                                                           self.long_jerk_control.get_jerk_down() if CC_IC.longComfortMode else self.CCP.JERK_LIMIT,
-                                                           self.long_limit_control.get_upper_limit() if CC_IC.longComfortMode else 0.,
-                                                           self.long_limit_control.get_lower_limit() if CC_IC.longComfortMode else 0.,
-                                                           accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held,
-                                                           CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available))
+        if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC:
+          # Experimental: keep the radar/Front Assist alive and send the legacy ACC_06/ACC_07 pair.
+          # Different CAN IDs from the radar's ACC_18, so there is no bus collision; whether the
+          # Gen2 ESP honors these legacy messages is exactly what this platform tests.
+          acc_control_mqb = mqbcan.acc_control_value(CS.out.cruiseState.available, CS.out.accFaulted, CC.longActive)
+          can_sends.extend(mqbcan.create_acc_accel_control(self.packer_pt, self.CAN.pt, CS.acc_type,
+                                                           self.meb_long_state.acc_enabled, accel, acc_control_mqb,
+                                                           braking_to_stop, leaving_standstill, held))
+        else:
+          can_sends.extend(self.CCS.create_acc_accel_control(self.packer_pt, self.CAN.pt, self.CP, CS.acc_type,
+                                                             self.meb_long_state.acc_enabled,
+                                                             self.long_jerk_control.get_jerk_up() if CC_IC.longComfortMode else self.CCP.JERK_LIMIT,
+                                                             self.long_jerk_control.get_jerk_down() if CC_IC.longComfortMode else self.CCP.JERK_LIMIT,
+                                                             self.long_limit_control.get_upper_limit() if CC_IC.longComfortMode else 0.,
+                                                             self.long_limit_control.get_lower_limit() if CC_IC.longComfortMode else 0.,
+                                                             accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held,
+                                                             CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available))
 
       else:
         starting = actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25)

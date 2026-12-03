@@ -1685,3 +1685,13 @@ FW_VERSIONS = {
     ],
   },
 }
+
+# Manual radar-splitter variant: same firmware as the stock Tiguan Mk3, but no VIN attributes, so it is
+# only selectable by hand after the splitter is fitted.
+FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3_RADAR_SPLITTER] = FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3]
+
+# Manual radar-ACC-off variant (no splitter; radar ACC coded off, Front Assist kept).
+FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3_RADAR_ACC_OFF] = FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3]
+
+# Manual legacy-ACC test variant (radar alive; ACC_06/07 instead of ACC_18).
+FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3_LEGACY_ACC] = FW_VERSIONS[CAR.VOLKSWAGEN_TIGUAN_MK3]

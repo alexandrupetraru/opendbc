@@ -284,6 +284,16 @@ class VolkswagenFlags(IntFlag):
   MEB_GEN2     = 2 ** 7
   MQB_EVO      = 2 ** 8
   MQB_EVO_GEN2 = 2 ** 13
+  # Camera-integrated Gen 2 with the J428 radar CAN splitter installed: the radar's ACC output is
+  # blocked from the gateway side and presented on the camera side, so the bus layout matches a
+  # gateway harness. Only select this platform when the splitter hardware is fitted.
+  MQB_EVO_GEN2_RADAR_SPLITTER = 2 ** 20
+  # Radar's ACC function coded off (Front Assist/AEB kept): the radar no longer transmits ACC_18,
+  # so openpilot can own ACC_18 on bus 0 with no splitter hardware. Coding experiment only.
+  MQB_EVO_GEN2_RADAR_ACC_OFF = 2 ** 21
+  # Experimental: radar/Front Assist stay on; openpilot sends the legacy ACC_06/ACC_07 messages
+  # (different CAN IDs from the radar's ACC_18) and the Gen2 ESP may or may not honor them.
+  MQB_EVO_GEN2_LEGACY_ACC = 2 ** 22
   MLB          = 2 ** 3
   FORD_CAR     = 2 ** 17
 
@@ -602,6 +612,32 @@ class CAR(Platforms):
     chassis_codes={"CT"},
     wmis={WMI.VOLKSWAGEN_EUROPE_SUV},
     flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES,
+  )
+  # Manual-selection variant only: empty VIN attributes keep the stock Tiguan Mk3 auto-match intact.
+  # Select this in the car list after fitting the J428 radar CAN splitter.
+  VOLKSWAGEN_TIGUAN_MK3_RADAR_SPLITTER = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Volkswagen Tiguan 2025-26 (Radar Splitter)")],
+    VolkswagenCarSpecs(wheelbase=2.681),
+    chassis_codes=set(),
+    wmis=set(),
+    flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES |
+          VolkswagenFlags.MQB_EVO_GEN2_RADAR_SPLITTER,
+  )
+  VOLKSWAGEN_TIGUAN_MK3_RADAR_ACC_OFF = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Volkswagen Tiguan 2025-26 (Radar ACC Off)")],
+    VolkswagenCarSpecs(wheelbase=2.681),
+    chassis_codes=set(),
+    wmis=set(),
+    flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES |
+          VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF,
+  )
+  VOLKSWAGEN_TIGUAN_MK3_LEGACY_ACC = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Volkswagen Tiguan 2025-26 (Legacy ACC test)")],
+    VolkswagenCarSpecs(wheelbase=2.681),
+    chassis_codes=set(),
+    wmis=set(),
+    flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES |
+          VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC,
   )
   VOLKSWAGEN_TOURAN_MK2 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Volkswagen Touran 2016-23")],

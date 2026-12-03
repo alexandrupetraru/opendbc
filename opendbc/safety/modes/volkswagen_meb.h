@@ -12,6 +12,8 @@
 #define MSG_QFK_01           0x13DU   // RX, for steering angle
 #define MSG_ACC_19           0x300U   // TX by OP, ACC HUD data to the instrument cluster
 #define MSG_ACC_18           0x14DU   // TX by OP, ACC control instructions to the drivetrain coordinator
+#define MSG_ACC_06           0x122U   // TX by OP (experimental legacy ACC), classic 8-byte ACC request
+#define MSG_ACC_07           0x12EU   // TX by OP (experimental legacy ACC), classic 8-byte ACC request
 #define MSG_Motor_51         0x10BU   // RX for TSK state and accel pedal
 #define MSG_TA_01            0x26BU   // TX for Travel Assist status
 #define MSG_EA_01            0x1A4U   // TX, for EA mitigation
@@ -54,6 +56,7 @@
 #define VW_MEB_LONG_TX_MSGS                                                            \
   {MSG_HCA_03, 0, 24, .check_relay = true},                                            \
   {MSG_ACC_19, 0, 48, .check_relay = true}, {MSG_ACC_18, 0, 32, .check_relay = true},  \
+  {MSG_ACC_06, 0, 8, .check_relay = true}, {MSG_ACC_07, 0, 8, .check_relay = true},    \
   {MSG_EA_01, 0, 8, .check_relay = false}, {MSG_EA_02, 0, 8, .check_relay = true},     \
   {MSG_KLR_01, 0, 8, .check_relay = false}, {MSG_KLR_01, 2, 8, .check_relay = true},   \
   {MSG_LDW_02, 0, 8, .check_relay = true}, {MSG_TA_01, 0, 8, .check_relay = true},     \
@@ -356,6 +359,33 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
     bool acc_status_active = (acc_status == VOLKSWAGEN_MEB_ACC_AKTIV_REGELT) ||
                              (acc_status == VOLKSWAGEN_MEB_ACC_OVERRIDE);
     if (acc_status_active && !safety.controls_allowed) {
+      tx = false;
+    }
+  }
+
+  // Experimental legacy ACC_06/ACC_07 checks (same signal layout as the classic MQB pair).
+  // The MQB_EVO ESP receives these alongside the radar's ACC_18; this platform tests whether it
+  // honors them. Keep the same accel limits and stock-AEB fallback as the ACC_18 path.
+  if ((msg->addr == MSG_ACC_06) || (msg->addr == MSG_ACC_07)) {
+    bool violation = false;
+    int desired_accel = 0;
+
+    if (msg->addr == MSG_ACC_06) {
+      desired_accel = from_offset((GET_BYTES_LE(msg, 3, 2) & 0x7FFU) * 5U, 7220);
+    } else {
+      int secondary_accel = ((int)msg->data[4] * 30) - 4600;
+      violation = (secondary_accel != 3020);  // enforce always inactive
+      desired_accel = from_offset(((GET_BYTES_LE(msg, 6, 2) >> 5) & 0x7FFU) * 5U, 7220);
+    }
+
+    const bool accel_violation = longitudinal_accel_checks(desired_accel, VOLKSWAGEN_MEB_LONG_LIMITS);
+    violation = violation || accel_violation;
+
+    if (safety.volkswagen_stock_aeb && (desired_accel != VOLKSWAGEN_MEB_LONG_LIMITS.inactive_accel)) {
+      violation = true;
+    }
+
+    if (violation) {
       tx = false;
     }
   }

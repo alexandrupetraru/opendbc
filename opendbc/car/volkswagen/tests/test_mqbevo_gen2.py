@@ -20,8 +20,8 @@ from opendbc.car.volkswagen.carstate import CarState
 from opendbc.car.volkswagen.fingerprints import FW_VERSIONS
 from opendbc.car.volkswagen.interface import CarInterface
 from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum
-from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation,
-                                           ICBM_OWN_BUTTON_ECHO_FRAMES)
+from opendbc.car.volkswagen.values import (CAR, CanBus, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags,
+                                           VolkswagenSafetyFlags, NetworkLocation, ICBM_OWN_BUTTON_ECHO_FRAMES)
 from opendbc.sunnypilot.car.volkswagen.icbm import (IntelligentCruiseButtonManagementInterface, minimum_set_speed_kph,
                                                      ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2, coarse_step_lands)
 
@@ -29,7 +29,12 @@ ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 Ecu = structs.CarParams.Ecu
 
-GEN2_PLATFORMS = tuple(p for p in CAR if p.config.flags & VolkswagenFlags.MQB_EVO_GEN2)
+# The radar-splitter variant is a manual platform: it deliberately has no VIN attributes and must not
+# inherit the camera-harness test assumptions. It is covered by TestGen2RadarSplitter.
+GEN2_PLATFORMS = tuple(p for p in CAR if (p.config.flags & VolkswagenFlags.MQB_EVO_GEN2) and
+                       not (p.config.flags & (VolkswagenFlags.MQB_EVO_GEN2_RADAR_SPLITTER |
+                                              VolkswagenFlags.MQB_EVO_GEN2_RADAR_ACC_OFF |
+                                              VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC)))
 
 # Messages a camera-integrated MQB Evo Gen 2 car does not transmit, or that must only be read behind an
 # explicit presence flag. Touching any of these unconditionally in carstate reproduces the canError.
@@ -106,6 +111,44 @@ class TestGen2PlatformConfig(unittest.TestCase):
     assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy(live, "WVGZZZ5NZTW000001", FW_VERSIONS) == {str(CAR.VOLKSWAGEN_TIGUAN_MK2)}
     # an unknown radar never matches anything
     assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy({(0x757, None): [b"\xf1\x87XXXXXXXXXX\xf1\x890000"]}, "WVGZZZCT6TW530140", FW_VERSIONS) == set()
+
+
+class TestGen2RadarSplitter(unittest.TestCase):
+  def test_splitter_platform_forces_gateway_and_keeps_radar(self):
+    CP, _, _ = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3_RADAR_SPLITTER, alpha_long=True)
+
+    self.assertEqual(CP.networkLocation, NetworkLocation.gateway)
+    self.assertFalse(CP.flags & VolkswagenFlags.DISABLE_RADAR)
+    self.assertFalse(CP.radarUnavailable)
+    self.assertTrue(CP.alphaLongitudinalAvailable)
+    self.assertTrue(CP.openpilotLongitudinalControl)
+
+    # Bus layout: gateway side 0, radar/camera side 2 (the splitter presents the radar there).
+    self.assertEqual(CanBus(CP).pt, 0)
+    self.assertEqual(CanBus(CP).ext, 2)
+
+    sc = CP.safetyConfigs[0]
+    self.assertFalse(sc.safetyParam & VolkswagenSafetyFlags.DISABLE_RADAR)
+    self.assertTrue(sc.safetyParam & VolkswagenSafetyFlags.LONG_CONTROL)
+
+  def test_acc_off_platform_forces_gateway_and_keeps_radar(self):
+    CP, _, _ = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3_RADAR_ACC_OFF, alpha_long=True)
+    self.assertEqual(CP.networkLocation, NetworkLocation.gateway)
+    self.assertFalse(CP.flags & VolkswagenFlags.DISABLE_RADAR)
+    self.assertFalse(CP.radarUnavailable)
+    self.assertTrue(CP.alphaLongitudinalAvailable)
+    self.assertTrue(CP.openpilotLongitudinalControl)
+    self.assertEqual(CanBus(CP).pt, 0)
+    self.assertEqual(CanBus(CP).ext, 2)
+
+  def test_legacy_acc_platform_keeps_radar_and_allows_long(self):
+    CP, _, _ = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3_LEGACY_ACC, alpha_long=True)
+    self.assertEqual(CP.networkLocation, NetworkLocation.gateway)
+    self.assertFalse(CP.flags & VolkswagenFlags.DISABLE_RADAR)
+    self.assertFalse(CP.radarUnavailable)
+    self.assertTrue(CP.alphaLongitudinalAvailable)
+    self.assertTrue(CP.openpilotLongitudinalControl)
+    self.assertTrue(CP.flags & VolkswagenFlags.MQB_EVO_GEN2_LEGACY_ACC)
 
 
 class TestGen2Dbc(unittest.TestCase):

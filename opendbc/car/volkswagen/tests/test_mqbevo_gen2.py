@@ -188,6 +188,37 @@ class TestGen2CarStateMessageHygiene(unittest.TestCase):
     assert pt.dbc.name_to_msg["SMLS_01"].address in pt.addresses
 
 
+class TestGen2SpeedLimitsNeverTakeCarStateDown(unittest.TestCase):
+  """The car's speed limits and map (PSD, sunnypilot's) raising leave no limit and no route ahead for that frame; the
+  car interface carries on (steering, cruise) and the next frame tries again."""
+
+  def _car_state(self):
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = CarState(CP, CP_SP, CP_IC)
+    presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 2},
+               "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}}
+    parsers = {bus: _RecordingParser(set(), presets) for bus in (Bus.pt, Bus.cam, Bus.alt)}
+    return CS, parsers
+
+  def test_a_raising_speed_limit_manager_is_contained(self):
+    CS, parsers = self._car_state()
+    ok = CS.update(parsers)
+    assert not ok[1].routeAheadValid
+
+    def boom(*args, **kwargs):
+      raise ValueError("a bad PSD frame")
+    for name in ("update", "get_route_ahead", "get_speed_limit_ahead"):
+      with self.subTest(failing=name):
+        CS, parsers = self._car_state()
+        setattr(CS.speed_limit_mgr, name, boom)
+        for _ in range(3):
+          ret, ret_sp, ret_ic = CS.update(parsers)  # never raises
+        assert CS.speed_limit_failures == 3
+        assert ret_sp.speedLimit == 0. and ret_sp.speedLimitAhead == 0. and not ret_sp.routeAheadValid
+        assert ret_ic.cruiseSpeedLimit == 0.
+        assert ret.vEgo is not None  # the rest of the car's state is still there
+
+
 class TestGen2StockLaneAssist(unittest.TestCase):
   """The car's own Lane Assist from the stock camera's LDW_02 lamps, as logged on the Tiguan Mk3: both lit while on and
   standing by (below ~60 km/h), green alone while active, yellow alone while it reacts to a line. Its request reaches

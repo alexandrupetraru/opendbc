@@ -2,6 +2,7 @@ from collections import deque
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
@@ -14,6 +15,7 @@ ButtonType = structs.CarState.ButtonEvent.Type
 OWN_BUTTON_TYPES = (ButtonType.setCruise, ButtonType.resumeCruise)
 # ICBM's SCC-L fast steps also assert the rocker: its echo must not read as a driver +/- either
 OWN_COARSE_BUTTON_TYPES = (ButtonType.accelCruise, ButtonType.decelCruise)
+SPEED_LIMIT_LOG_FRAMES = 1000  # 10 s at 100 Hz: a speed limit / route ahead failure is logged at most this often
 
 
 class CarState(CarStateBase, MadsCarState):
@@ -36,6 +38,7 @@ class CarState(CarStateBase, MadsCarState):
     self.speed_limit_mgr = SpeedLimitManager(CP, speed_limit_max_kph=120, predicative=False, predicative_speed_limit=False, predicative_curve=False,
                                              lookahead=bool(CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT))
     self.speed_limit_predicative_type = 0
+    self.speed_limit_failures = 0  # frames the speed limits / route ahead raised (_update_speed_limits)
     self.force_rhd_for_bsm = False
     self.acc_type = 0
     self.hca_status_last = None
@@ -83,6 +86,35 @@ class CarState(CarStateBase, MadsCarState):
       self.button_states[button.event_type] = state
 
     return button_events
+
+  def _update_speed_limits(self, ret, ret_ic, ret_sp, psd_04, psd_05, psd_06, vze_04, raining, diagnose_01) -> None:
+    """The car's speed limits and map (PSD) for sunnypilot. Never takes the car interface down with it: a failure
+    leaves no speed limit and no route ahead (logged at most every SPEED_LIMIT_LOG_S), the next frame tries again."""
+    try:
+      self.speed_limit_mgr.enable_predicative_speed_limit(self.enable_predicative_speed_limit, self.enable_pred_react_to_speed_limits,
+                                                          self.enable_pred_react_to_curves)
+      self.speed_limit_mgr.update(ret.vEgo, psd_04, psd_05, psd_06, vze_04, raining, diagnose_01)
+      cruise_limit = float(self.speed_limit_mgr.get_speed_limit())
+      limit_pred = float(self.speed_limit_mgr.get_speed_limit_predicative())
+      limit_pred_type = int(self.speed_limit_mgr.get_speed_limit_predicative_type())
+      ahead, ahead_dist = self.speed_limit_mgr.get_speed_limit_ahead()
+      route = None
+      if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:  # the car's map for SCC-L's bends and town stops
+        valid, dists, curvs, street = self.speed_limit_mgr.get_route_ahead()
+        route = (bool(valid), [float(d) for d in dists], [float(k) for k in curvs], int(street))
+    except Exception:
+      self.speed_limit_failures += 1
+      if self.speed_limit_failures == 1 or self.speed_limit_failures % SPEED_LIMIT_LOG_FRAMES == 0:
+        carlog.exception(f"volkswagen: speed limit / route ahead failed ({self.speed_limit_failures} frames)")
+      cruise_limit, limit_pred, limit_pred_type, ahead, ahead_dist, route = 0., 0., 0, 0., 0., None
+    ret_ic.cruiseSpeedLimit = cruise_limit
+    ret_ic.cruiseSpeedLimitPredicative = limit_pred
+    ret_ic.cruiseSpeedLimitPredicativeType = limit_pred_type
+    self.speed_limit_predicative_type = limit_pred_type
+    ret_sp.speedLimit = cruise_limit
+    ret_sp.speedLimitAhead, ret_sp.speedLimitAheadDistance = float(ahead), float(ahead_dist)
+    if route is not None:
+      ret_sp.routeAheadValid, ret_sp.routeCurvatureDist, ret_sp.routeCurvature, ret_sp.streetType = route
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     pt_cp = can_parsers[Bus.pt]
@@ -463,18 +495,8 @@ class CarState(CarStateBase, MadsCarState):
     psd_06_values = pt_cp.vl["PSD_06"] if not psd_06_values and self.CP.flags & VolkswagenFlags.STOCK_PSD_06_PRESENT else psd_06_values # try to get from bus 0
     diagnose_01_values = pt_cp.vl["Diagnose_01"] if self.CP.flags & VolkswagenFlags.STOCK_DIAGNOSE_01_PRESENT else {}
 
-    self.speed_limit_mgr.enable_predicative_speed_limit(self.enable_predicative_speed_limit, self.enable_pred_react_to_speed_limits, self.enable_pred_react_to_curves)
-    self.speed_limit_mgr.update(ret.vEgo, psd_04_values, psd_05_values, psd_06_values, vze_04_values, raining, diagnose_01_values)
-    ret_ic.cruiseSpeedLimit = self.speed_limit_mgr.get_speed_limit()
-    ret_ic.cruiseSpeedLimitPredicative = self.speed_limit_mgr.get_speed_limit_predicative()
-    ret_ic.cruiseSpeedLimitPredicativeType = self.speed_limit_mgr.get_speed_limit_predicative_type()
-    self.speed_limit_predicative_type = ret_ic.cruiseSpeedLimitPredicativeType
-
-    ret_sp.speedLimit = ret_ic.cruiseSpeedLimit
-    ret_sp.speedLimitAhead, ret_sp.speedLimitAheadDistance = self.speed_limit_mgr.get_speed_limit_ahead()
-    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:  # the car's map for SCC-L's bends and town stops
-      ret_sp.routeAheadValid, ret_sp.routeCurvatureDist, ret_sp.routeCurvature, ret_sp.streetType = \
-        self.speed_limit_mgr.get_route_ahead()
+    self._update_speed_limits(ret, ret_ic, ret_sp, psd_04_values, psd_05_values, psd_06_values, vze_04_values, raining,
+                              diagnose_01_values)
     
     # Update button states for turn signals and ACC controls, capture all ACC button state/config for passthrough
     # turn signal effect

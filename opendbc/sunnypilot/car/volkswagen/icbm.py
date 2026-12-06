@@ -133,6 +133,10 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
     expected = before - fine
     snap_now = snap - fine if snap is not None else None
     shown = None if (fine and 0 <= cluster - expected <= 1) else coarse_step_shown(expected, cluster, up, snap_now)
+    # our 1 km/h presses since a step sent far over the car's speed are answered with the car's speed too: the set speed
+    # lands near the car's speed however many of them were sent
+    if shown is False and snap is not None and coarse_step_shown(before, cluster, up, snap):
+      shown = True
     if shown is not None:
       self.coarse_pending = None
       if not shown:

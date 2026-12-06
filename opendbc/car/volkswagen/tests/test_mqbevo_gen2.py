@@ -720,16 +720,25 @@ class TestIcbmSetPressSnap(unittest.TestCase):
     icbm = IntelligentCruiseButtonManagementInterface(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO | VolkswagenFlags.MQB_EVO_GEN2), None)
     return icbm, CS, cruise, packer
 
-  def _step_answered_with(self, landed_kph, with_speed=True):
+  def _step_answered_with(self, landed_kph, with_speed=True, fine_presses_first=False):
     icbm, CS, cruise, packer = self._interface_and_cs()
     if not with_speed:
       del CS.out.vEgo
     cc_sp = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.decreaseCoarse, vTarget=50))
     assert icbm.update(cc_sp, CS, packer, 100, 0) and icbm.coarse_pending is not None
+    frame = 101
+    if fine_presses_first:
+      # no answer yet: after COARSE_DOWN_WAIT_S the 1 km/h presses down carry on (the car answers late)
+      down = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.decrease, vTarget=50))
+      for frame in range(101, 160):
+        icbm.update(down, CS, packer, frame, 0)
+        if icbm.coarse_pending is not None and icbm.coarse_pending[3] == 2:
+          break  # the car answers now, the step and both presses at once
+      assert icbm.coarse_pending is not None and icbm.coarse_pending[3] == 2, icbm.coarse_pending
     cruise.speedCluster = landed_kph / 3.6
     idle = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.none, vTarget=50))
-    for frame in range(101, 200):
-      icbm.update(idle, CS, packer, frame, 0)
+    for f in range(frame + 1, frame + 100):
+      icbm.update(idle, CS, packer, f, 0)
     return icbm
 
   def test_a_fast_step_answered_with_the_cars_speed_keeps_fast_steps_on(self):
@@ -740,6 +749,11 @@ class TestIcbmSetPressSnap(unittest.TestCase):
     assert self._step_answered_with(60).coarse_disabled
     # and without the car's speed known, as before
     assert self._step_answered_with(72, with_speed=False).coarse_disabled
+
+  def test_a_late_answer_after_our_1_km_h_presses_keeps_fast_steps_on(self):
+    # review finding: those presses, also far over the car's speed, land on the car's speed too, not 1 km/h lower each
+    icbm = self._step_answered_with(72, fine_presses_first=True)
+    assert icbm.coarse_pending is None and not icbm.coarse_disabled
 
 
 class TestCarStateOwnButtonEcho(unittest.TestCase):

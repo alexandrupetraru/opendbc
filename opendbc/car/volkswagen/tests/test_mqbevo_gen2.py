@@ -23,7 +23,8 @@ from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum
 from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation,
                                            ICBM_OWN_BUTTON_ECHO_FRAMES)
 from opendbc.sunnypilot.car.volkswagen.icbm import (IntelligentCruiseButtonManagementInterface, minimum_set_speed_kph,
-                                                     ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2, coarse_step_lands)
+                                                     ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2, coarse_step_lands,
+                                                     down_press_may_undershoot, set_press_landing_kph, set_press_snaps)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
@@ -685,6 +686,60 @@ class TestIcbmFastSteps(unittest.TestCase):
     self.cruise.enabled = False
     assert self._send(SendButtonState.decreaseCoarse, 52, 100) is None
     assert self.CS.own_coarse_frames_left == 0
+
+
+class TestIcbmSetPressSnap(unittest.TestCase):
+  """Gen 2's ACC answers a down press (SET or the rocker) far over the car's speed with the car's speed, not a step.
+  Fitted on the owner's logged presses; on 2026-12-06 it took the set speed 11-12 km/h under what SCC-L asked for."""
+
+  def test_only_where_measured(self):
+    assert set_press_snaps(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO | VolkswagenFlags.MQB_EVO_GEN2))
+    assert not set_press_snaps(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO))
+    assert not set_press_snaps(SimpleNamespace(flags=0)) and not set_press_snaps(None)
+
+  def test_the_logged_landings(self):
+    # (car's speed, where the set speed landed) from the owner's drives
+    for v, landed in ((30.2, 32), (42.8, 45), (47.3, 50), (50.1, 52), (56.5, 59), (68.6, 72), (74.5, 78), (38.4, 40)):
+      assert abs(set_press_landing_kph(v) - landed) <= 1.0, (v, landed, set_press_landing_kph(v))
+
+  def test_waits_only_where_a_press_may_land_under_the_target(self):
+    assert down_press_may_undershoot(70, 57, 43)      # 2026-12-06: it landed at 45
+    assert down_press_may_undershoot(70, 43, 30)      # a bend hold's 43: it landed at 32
+    assert not down_press_may_undershoot(70, 40, 50)  # a slowdown under the car's speed: the fast way down
+    assert not down_press_may_undershoot(52, 51, 49)  # close to the car's speed: a step
+    assert not down_press_may_undershoot(70, 57, 55)  # the car's speed has come up: it lands at 57.6
+
+  def _interface_and_cs(self):
+    dbc_name = DBC[CAR.AUDI_A3_MK4][Bus.pt]
+    packer, msg = CANPacker(dbc_name), DBCFile(dbc_name).name_to_msg["GRA_ACC_01"]
+    stock = {name: 0 for name in msg.sigs}
+    stock.update({"COUNTER": 3, "GRA_Hauptschalter": 1, "GRA_Typ468": 2})
+    cruise = SimpleNamespace(enabled=True, speedCluster=90 / 3.6)
+    CS = SimpleNamespace(out=SimpleNamespace(cruiseState=cruise, vEgo=68.6 / 3.6), gra_stock_values=stock,
+                         own_button_frames_left=0, own_coarse_frames_left=0)
+    icbm = IntelligentCruiseButtonManagementInterface(SimpleNamespace(flags=VolkswagenFlags.MQB_EVO | VolkswagenFlags.MQB_EVO_GEN2), None)
+    return icbm, CS, cruise, packer
+
+  def _step_answered_with(self, landed_kph, with_speed=True):
+    icbm, CS, cruise, packer = self._interface_and_cs()
+    if not with_speed:
+      del CS.out.vEgo
+    cc_sp = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.decreaseCoarse, vTarget=50))
+    assert icbm.update(cc_sp, CS, packer, 100, 0) and icbm.coarse_pending is not None
+    cruise.speedCluster = landed_kph / 3.6
+    idle = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=SendButtonState.none, vTarget=50))
+    for frame in range(101, 200):
+      icbm.update(idle, CS, packer, frame, 0)
+    return icbm
+
+  def test_a_fast_step_answered_with_the_cars_speed_keeps_fast_steps_on(self):
+    # logged on drive a9: 90 -> 72 at 68.6 km/h
+    icbm = self._step_answered_with(72)
+    assert icbm.coarse_pending is None and not icbm.coarse_disabled
+    # a jump that is neither a step nor the car's speed still turns them off
+    assert self._step_answered_with(60).coarse_disabled
+    # and without the car's speed known, as before
+    assert self._step_answered_with(72, with_speed=False).coarse_disabled
 
 
 class TestCarStateOwnButtonEcho(unittest.TestCase):

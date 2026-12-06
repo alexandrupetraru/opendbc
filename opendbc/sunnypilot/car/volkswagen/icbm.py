@@ -46,6 +46,36 @@ COARSE_WATCH_MIN_KPH = 5   # ... after a step of at least this; a car answering 
 COARSE_TARGET_STABLE_FRAMES = 10  # an up step only toward a target that has held this long (never a stale one)
 
 
+# A down press (SET, or the rocker) with the set speed well over the car's speed: this ACC (MQB Evo Gen 2) does not take
+# 1 km/h or a step off, it takes the car's speed (as the cluster shows it, a few % over the real one). Fitted on 40 such
+# answers in the owner's logs (2026-11-27 to 12-06): the set speed landed at v + 0.67 + 0.035 v km/h (p90 residual 0.5),
+# from 4.5 km/h over the car's speed (mixed with -1 up to 7.5, nearly always past it). 70 -> 32 at 30 km/h when ICBM
+# wanted a bend hold's 43, 70 -> 45 at 43 km/h when it wanted 57: the set speed then sat 11-12 km/h under what SCC-L
+# asked for, and the car could not follow a car ahead pulling away.
+SET_SNAP_GAP_KPH = 4.        # set speed this far over the car's speed: a down press may take the car's speed
+SET_SNAP_LAND_KPH = 0.67     # where it lands: v + this + SET_SNAP_LAND_FRAC * v
+SET_SNAP_LAND_FRAC = 0.035
+SET_SNAP_LAND_TOL_KPH = 0.5  # p90 of the fit's residual
+
+
+def set_press_snaps(CP) -> bool:
+  """Whether this car's ACC answers a down press far over the car's speed with the car's speed (measured on Gen 2)."""
+  return CP is not None and bool(getattr(CP, "flags", 0) & VolkswagenFlags.MQB_EVO_GEN2)
+
+
+def set_press_landing_kph(v_kph: float) -> float:
+  """Where a down press that takes the car's speed lands, most likely."""
+  return v_kph + SET_SNAP_LAND_KPH + SET_SNAP_LAND_FRAC * v_kph
+
+
+def down_press_may_undershoot(cluster_kph: float, target_kph: float, v_kph: float) -> bool:
+  """True when a down press now may take the set speed under the target: it may take the car's speed, which is under
+  the target. ICBM waits instead, until the car's speed has come up to where a press lands at or over the target, or
+  the target is under it (a slowdown, where landing on the car's speed is the fastest way down)."""
+  return cluster_kph - v_kph >= SET_SNAP_GAP_KPH and \
+    target_kph > set_press_landing_kph(v_kph) - SET_SNAP_LAND_TOL_KPH
+
+
 def coarse_step_lands(cluster_kph: int, target_kph: int, up: bool, min_kph: int) -> bool:
   """True when one rocker tap from cluster_kph cannot pass target_kph (nor go under min_kph) whatever the car makes
   of it: the next multiple of 10, a 10 km/h step or a 1 km/h step; an up tap even if applied twice."""
@@ -54,13 +84,17 @@ def coarse_step_lands(cluster_kph: int, target_kph: int, up: bool, min_kph: int)
   return cluster_kph - COARSE_STEP_KPH >= max(target_kph, min_kph)
 
 
-def coarse_step_shown(before_kph: int, now_kph: int, up: bool) -> bool | None:
-  """Whether the car's set speed shows a step sent from before_kph: True as expected (1 to 10 km/h the right way),
-  False if it moved otherwise, None while unchanged."""
+def coarse_step_shown(before_kph: int, now_kph: int, up: bool, snap_kph: float | None = None) -> bool | None:
+  """Whether the car's set speed shows a step sent from before_kph: True as expected (1 to 10 km/h the right way, or
+  for a down step sent far over the car's speed, the car's speed: snap_kph, set_press_landing_kph), False if it moved
+  otherwise, None while unchanged."""
   if now_kph == before_kph:
     return None
   moved = now_kph - before_kph
-  return 0 < moved <= COARSE_STEP_KPH if up else -COARSE_STEP_KPH <= moved < 0
+  if up:
+    return 0 < moved <= COARSE_STEP_KPH
+  snapped = snap_kph is not None and moved < 0 and abs(now_kph - snap_kph) <= SET_SNAP_LAND_TOL_KPH + 1.
+  return -COARSE_STEP_KPH <= moved < 0 or snapped
 
 
 class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManagementInterfaceBase):
@@ -93,11 +127,12 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
 
   def _check_coarse_pending(self, cluster: int) -> bool:
     """Follows a sent step until the car shows it. True while presses must wait."""
-    before, sent, up, fine = self.coarse_pending
+    before, sent, up, fine, snap = self.coarse_pending
     # our own 1 km/h presses down since the step (allowed after COARSE_DOWN_WAIT_S) are not the step's answer; the
     # last of them may still be on its way
     expected = before - fine
-    shown = None if (fine and 0 <= cluster - expected <= 1) else coarse_step_shown(expected, cluster, up)
+    snap_now = snap - fine if snap is not None else None
+    shown = None if (fine and 0 <= cluster - expected <= 1) else coarse_step_shown(expected, cluster, up, snap_now)
     if shown is not None:
       self.coarse_pending = None
       if not shown:
@@ -182,7 +217,12 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
         if coarse:
           can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, coarse_up=up, coarse_down=down))
           CS.own_coarse_frames_left = ICBM_OWN_BUTTON_ECHO_FRAMES
-          self.coarse_pending = [cluster, self.frame, up, 0]
+          # a down step far over the car's speed may be answered with the car's speed: that is no wrong answer
+          v_ego = getattr(CS.out, "vEgo", None)
+          snap = None
+          if down and v_ego is not None and set_press_snaps(self.CP) and cluster - v_ego * CV.MS_TO_KPH >= SET_SNAP_GAP_KPH:
+            snap = set_press_landing_kph(v_ego * CV.MS_TO_KPH)
+          self.coarse_pending = [cluster, self.frame, up, 0, snap]
         else:
           can_sends.append(self.CCS.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, up=up, down=down))
           if self.coarse_pending is not None and down:

@@ -203,6 +203,26 @@ class CarInterface(CarInterfaceBase):
     return ret
 
   @staticmethod
+  def apply_gateway_harness(CP: structs.CarParams) -> bool:
+    """The harness at the gateway (J533) instead of the camera, on an MEB / MQB Evo car: CAN0 the gateway's end of the
+    cut ADAS CAN, CAN2 the car's end with the radar and the camera. Nothing on the CAN tells this from the camera harness
+    while the car is fingerprinted (the harness relay joins both ends then), and a harness built without CAN1 lacks the
+    powertrain messages the automatic check looks for, so the owner says it (sunnypilot's VolkswagenGatewayHarness).
+    The radar then stays on: openpilot longitudinal blocks its ACC messages at the relay instead of switching it off over
+    UDS, and its AEB passes through. True when the car's parameters were changed."""
+    if not (CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO)) or CP.networkLocation == NetworkLocation.gateway:
+      return False
+    CP.networkLocation = NetworkLocation.gateway
+    CP.flags &= ~VolkswagenFlags.DISABLE_RADAR.value
+    for cfg in CP.safetyConfigs:
+      if cfg.safetyModel in (structs.CarParams.SafetyModel.volkswagenMeb, structs.CarParams.SafetyModel.volkswagenMqbEvo):
+        cfg.safetyParam &= ~VolkswagenSafetyFlags.DISABLE_RADAR.value
+    # these cars send no radar tracks (Strukturen_01) on CAN; MQB Evo Gen 2 has no radar parser at all: vision leads
+    CP.radarUnavailable = True
+    CP.alphaLongitudinalAvailable = True
+    return True
+
+  @staticmethod
   def pre_init(CP, CP_SP, CP_IC, can_recv, can_send):
     # fork custom method in CarD called at a point, where car params can still be changed
     # check pre conditions for successful radar disable

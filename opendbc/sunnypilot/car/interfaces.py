@@ -118,6 +118,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
+  _initialize_volkswagen(CI, CP, params_dict)
 
 
 def _initialize_custom_longitudinal_tuning(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
@@ -198,3 +199,10 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
     if toyota_tss2_smooth and CP.flags & ToyotaFlags.TSS2 and CP.openpilotLongitudinalControl:
       CP_SP.flags |= ToyotaFlagsSP.TSS2_SMOOTH.value
+
+
+def _initialize_volkswagen(CI, CP: structs.CarParams, params_dict: dict[str, str]) -> None:
+  # the harness sits at the gateway (J533) instead of the camera: nothing on the car's CAN tells the two apart while the
+  # car is fingerprinted (the harness relay joins both sides then), so the owner says which one is fitted
+  if CP.brand == 'volkswagen' and int(params_dict.get("VolkswagenGatewayHarness", 0)) == 1:
+    CI.apply_gateway_harness(CP)

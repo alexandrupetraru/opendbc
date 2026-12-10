@@ -20,7 +20,8 @@ from opendbc.car.volkswagen.carstate import CarState
 from opendbc.car.volkswagen.fingerprints import FW_VERSIONS
 from opendbc.car.volkswagen.interface import CarInterface
 from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum
-from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation,
+from opendbc.car.volkswagen.values import (CAR, DBC, FW_QUERY_CONFIG, WMI, VolkswagenFlags, NetworkLocation, CanBus,
+                                           VolkswagenSafetyFlags,
                                            ICBM_OWN_BUTTON_ECHO_FRAMES)
 from opendbc.sunnypilot.car.volkswagen.icbm import (IntelligentCruiseButtonManagementInterface, minimum_set_speed_kph,
                                                      ICBM_MIN_SET_SPEED_KPH_MQB_EVO_GEN2, coarse_step_lands,
@@ -754,6 +755,47 @@ class TestIcbmSetPressSnap(unittest.TestCase):
     # review finding: those presses, also far over the car's speed, land on the car's speed too, not 1 km/h lower each
     icbm = self._step_answered_with(72, fine_presses_first=True)
     assert icbm.coarse_pending is None and not icbm.coarse_disabled
+
+
+class TestGatewayHarness(unittest.TestCase):
+  """The owner's harness at the gateway (VolkswagenGatewayHarness): CAN0 the gateway's end of the cut ADAS CAN, CAN2 the
+  radar and camera. The fingerprint cannot tell it from the camera harness, so the setting decides."""
+
+  @staticmethod
+  def _with(setting: str, alpha_long: bool):
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    fp = gen_empty_fingerprint()
+    for addr in (0x3C0, 0xFC, 0xFD, 0x13D, 0x14D, 0x300, 0x303):  # gateway side and radar/camera, all seen on 0 and 2
+      fp[0][addr] = 8
+      fp[2][addr] = 8
+    CP, CP_SP, _ = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, fp, alpha_long=alpha_long)
+    setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": setting}])
+    return CP
+
+  def test_off_it_stays_the_camera_harness(self):
+    for alpha_long in (False, True):
+      CP = self._with("0", alpha_long)
+      assert CP.networkLocation == NetworkLocation.fwdCamera
+      assert CanBus(CP).ext == 0
+      assert bool(CP.flags & VolkswagenFlags.DISABLE_RADAR) == True  # noqa: E712  (the camera harness switches the radar off)
+
+  def test_on_the_radar_is_on_the_car_side_and_stays_on(self):
+    for alpha_long in (False, True):
+      CP = self._with("1", alpha_long)
+      assert CP.networkLocation == NetworkLocation.gateway
+      assert (CanBus(CP).pt, CanBus(CP).ext, CanBus(CP).cam) == (0, 2, 2)
+      assert not CP.flags & VolkswagenFlags.DISABLE_RADAR
+      assert not CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.DISABLE_RADAR.value
+      assert CP.safetyConfigs[-1].safetyModel == structs.CarParams.SafetyModel.volkswagenMqbEvo
+      assert CP.alphaLongitudinalAvailable and CP.radarUnavailable
+      assert CP.openpilotLongitudinalControl == alpha_long
+      assert bool(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL.value) == alpha_long
+      assert CP.pcmCruise == (not alpha_long)
+
+  def test_on_the_car_state_reads_the_radar_from_can2(self):
+    CP = self._with("1", True)
+    parsers = CarState.get_can_parsers(CP, None)
+    assert parsers[Bus.pt].bus == 0 and parsers[Bus.cam].bus == 2
 
 
 class TestCarStateOwnButtonEcho(unittest.TestCase):

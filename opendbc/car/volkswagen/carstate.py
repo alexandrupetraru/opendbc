@@ -452,7 +452,10 @@ class CarState(CarStateBase, MadsCarState):
     long_control_inhibit = (self.CP.flags & VolkswagenFlags.MEB and
                             pt_cp.vl["VMM_02"]["Long_Control_Inhibit"] == 2)
 
-    aeb_unavailable = (not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) and
+    # MQB Evo Gen 2: AWV_Unavailable flickers for single radar frames (0.1-2 s) in normal driving while the car's own ACC
+    # keeps working (owner's Tiguan Mk3: 10 of 17 drives, up to 33 times in 20 min, Nov-Dec 2026). It is no ACC fault
+    # there, and with the harness at the gateway (radar on) each flicker disengaged openpilot with "Cruise Fault".
+    aeb_unavailable = (not (self.CP.flags & (VolkswagenFlags.DISABLE_RADAR | VolkswagenFlags.MQB_EVO_GEN2)) and
                        bool(ext_cp.vl["AWV_03"]["AWV_Unavailable"]))
     # MEB has verified leading indicators for the short TSK fault tail, so use
     # upstream's measured 10-frame window. MQB Evo has no identified VMM

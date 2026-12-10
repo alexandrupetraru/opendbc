@@ -820,6 +820,49 @@ class TestGatewayHarness(unittest.TestCase):
         assert not seen[Bus.pt] & on_can2, seen[Bus.pt] & on_can2
 
 
+class TestGen2RadarConstants(unittest.TestCase):
+  """The owner's Tiguan Mk3 on the gateway harness, 2026-12-11 (route e7)."""
+
+  @staticmethod
+  def _decode(platform, dat):
+    msg = DBCFile(DBC[platform][Bus.pt]).name_to_msg["ACC_18"]
+    v = int.from_bytes(dat, "little")
+    return {n: ((v >> s.start_bit) & ((1 << s.size) - 1)) * s.factor + s.offset for n, s in msg.sigs.items()}
+
+  def test_acc_18_carries_what_the_radar_sends_in_every_state(self):
+    # The radar sends these in every ACC state (225,000 frames over three drives). With the freewheel strategy at 0 the
+    # car coasted from 16 to 4 km/h at -0.1 m/s^2 while openpilot asked for +0.2..+0.6 m/s^2.
+    for platform in GEN2_PLATFORMS:
+      CP = SimpleNamespace(carFingerprint=platform, flags=platform.config.flags)
+      packer = CANPacker(DBC[platform][Bus.pt])
+      for acc_enabled, status in ((True, mebcan.ACC_CTRL_ACTIVE), (True, mebcan.ACC_CTRL_OVERRIDE), (False, mebcan.ACC_CTRL_ENABLED)):
+        with self.subTest(platform=platform, status=status):
+          address, dat, _ = mebcan.create_acc_accel_control(packer, 0, CP, 2, acc_enabled, 0.7, 0.7, 0., 0., 0.4, status, 0,
+                                                            False, False, False, 12.0, False)[0]
+          sigs = self._decode(platform, dat)
+          assert address == 0x14D
+          assert (sigs["ACC_Freilaufstrategie_TSK"], sigs["Accel_Boost"], sigs["SET_ME_0x2FE"]) == (1, 62, 0x2FE)
+          assert abs(sigs["ACC_Sollbeschleunigung_02"] - 0.4) < 0.01 and sigs["ACC_Status_ACC"] == status
+
+  def test_a_radar_unavailable_flicker_is_no_cruise_fault(self):
+    # AWV_Unavailable flickers for single frames in normal driving while the car's own ACC works on; with the radar on
+    # (gateway harness) each flicker gave accFaulted, "Cruise Fault", and disengaged.
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    for alpha_long in (False, True):
+      with self.subTest(alpha_long=alpha_long):
+        CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, alpha_long=alpha_long)
+        setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": "1"}])
+        assert not CP.flags & VolkswagenFlags.DISABLE_RADAR
+        CS = CarState(CP, CP_SP, CP_IC)
+        presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 3},
+                   "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}, "AWV_03": {"AWV_Unavailable": 1}}
+        seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+        for _ in range(5):
+          ret, _, _ = CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+          assert not ret.accFaulted
+        assert "AWV_03" in seen[Bus.cam]  # still read: stock FCW / AEB come from it
+
+
 class TestCarStateOwnButtonEcho(unittest.TestCase):
   def setUp(self):
     CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3)

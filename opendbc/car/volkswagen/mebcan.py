@@ -323,6 +323,17 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
       "SET_ME_0x2FE": 0x2FE, # unclear if neccessary
     })
 
+  if CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+    # What the car's own radar sends in every ACC state (Tiguan Mk3, 225,000 ACC_18 frames over three drives, Dec 2026).
+    # With the freewheel strategy left at 0 the drivetrain kept coasting under small positive requests: openpilot asked
+    # for +0.2..+0.6 m/s^2 for 80 s and the car rolled from 16 down to 4 km/h at -0.1 m/s^2 (route e7, 2026-12-11).
+    # The radar's ACC gets +0.1..+0.4 m/s^2 out of the same car at those speeds (MQB's ACC_Freilauf_Info is the same idea).
+    values.update({
+      "ACC_Freilaufstrategie_TSK": 1,
+      "Accel_Boost": 62,
+      "SET_ME_0x2FE": 0x2FE,
+    })
+
   commands.append(packer.make_can_msg("ACC_18", bus, values))
 
   if travel_assist_available:

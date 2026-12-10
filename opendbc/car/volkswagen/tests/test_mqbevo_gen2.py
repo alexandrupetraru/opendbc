@@ -797,6 +797,28 @@ class TestGatewayHarness(unittest.TestCase):
     parsers = CarState.get_can_parsers(CP, None)
     assert parsers[Bus.pt].bus == 0 and parsers[Bus.cam].bus == 2
 
+  def test_on_each_message_is_read_from_the_side_it_arrives_on(self):
+    # The owner's car on the gateway harness, 2026-12-11: CAN0 had the gateway's messages and the side radar
+    # (MEB_Side_Assist_01, 0x24C), CAN2 only the front radar and camera. Reading the side radar from CAN2 gave canError.
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    fp = gen_empty_fingerprint()
+    fp[0][0x24C] = 8
+    for alpha_long in (False, True):
+      with self.subTest(alpha_long=alpha_long):
+        CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, fp, alpha_long=alpha_long)
+        setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": "1"}])
+        assert CP.flags & VolkswagenFlags.HAS_BSM and CP.networkLocation == NetworkLocation.gateway
+        CS = CarState(CP, CP_SP, CP_IC)
+        presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 2},
+                   "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}}
+        seen = {Bus.pt: set(), Bus.cam: set(), Bus.alt: set()}
+        for _ in range(3):
+          CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
+        on_can2 = {"ACC_18", "ACC_19", "AWV_03", "LDW_02", "TA_01", "EA_01", "EA_02", "VZE_04"}
+        assert "MEB_Side_Assist_01" in seen[Bus.pt]
+        assert seen[Bus.cam] <= on_can2, seen[Bus.cam] - on_can2
+        assert not seen[Bus.pt] & on_can2, seen[Bus.pt] & on_can2
+
 
 class TestCarStateOwnButtonEcho(unittest.TestCase):
   def setUp(self):

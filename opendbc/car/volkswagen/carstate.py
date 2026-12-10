@@ -390,7 +390,9 @@ class CarState(CarStateBase, MadsCarState):
     # Consume blind-spot monitoring info/warning LED states, if available.
     # Infostufe: BSM LED on, Warnung: BSM LED flashing
     if self.CP.flags & VolkswagenFlags.HAS_BSM:
-      bsm_bus = pt_cp if (self.CP.flags & VolkswagenFlags.MEB_GEN2) else ext_cp
+      # Gen 2 cars (MEB Gen 2, MQB Evo Gen 2) get the side radar's message through the gateway: on the powertrain end
+      # with the harness at the camera or at the gateway (the cut ADAS CAN carries only the front radar and camera)
+      bsm_bus = pt_cp if (self.CP.flags & (VolkswagenFlags.MEB_GEN2 | VolkswagenFlags.MQB_EVO_GEN2)) else ext_cp
       blindspot_driver    = bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Driver"]) or bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Driver"])
       blindspot_passenger = bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Passenger"]) or bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Passenger"])
       car_is_lhd = True if not self.force_rhd_for_bsm else False # TODO

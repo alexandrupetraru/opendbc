@@ -14,9 +14,12 @@ from opendbc.sunnypilot.car.nissan.nissancan_ext import create_cruise_throttle_m
 
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 
+# the coarse (10 km/h rocker) states are Volkswagen's; anywhere else they are an ordinary press the same way
 BUTTONS = {
   SendButtonState.increase: "RES_BUTTON",
   SendButtonState.decrease: "SET_BUTTON",
+  SendButtonState.increaseCoarse: "RES_BUTTON",
+  SendButtonState.decreaseCoarse: "SET_BUTTON",
 }
 
 # Driver presses swallowed while ICBM owns CRUISE_THROTTLE, replayed afterward

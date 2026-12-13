@@ -20,9 +20,12 @@ BUTTON_COPIES_TIME = 7
 BUTTON_COPIES_TIME_IMPERIAL = [BUTTON_COPIES_TIME + 3, 70]
 BUTTON_COPIES_TIME_METRIC = [BUTTON_COPIES_TIME, 40]
 
+# the coarse (10 km/h rocker) states are Volkswagen's; anywhere else they are an ordinary press the same way
 BUTTONS = {
   SendButtonState.increase: Buttons.RES_ACCEL,
   SendButtonState.decrease: Buttons.SET_DECEL,
+  SendButtonState.increaseCoarse: Buttons.RES_ACCEL,
+  SendButtonState.decreaseCoarse: Buttons.SET_DECEL,
 }
 
 

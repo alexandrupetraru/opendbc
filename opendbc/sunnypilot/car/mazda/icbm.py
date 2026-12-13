@@ -14,9 +14,12 @@ from opendbc.sunnypilot.car.intelligent_cruise_button_management_interface_base 
 ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 
+# the coarse (10 km/h rocker) states are Volkswagen's; anywhere else they are an ordinary press the same way
 BUTTONS = {
   SendButtonState.increase: Buttons.SET_PLUS,
   SendButtonState.decrease: Buttons.SET_MINUS,
+  SendButtonState.increaseCoarse: Buttons.SET_PLUS,
+  SendButtonState.decreaseCoarse: Buttons.SET_MINUS,
 }
 
 

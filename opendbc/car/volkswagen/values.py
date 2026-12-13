@@ -28,6 +28,9 @@ DashcamOnlyReason = structs.CarParamsIC.DashcamOnlyReason
 Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
 
 RADAR_DISABLE_STATE: dict[str, bool] = {"error": False}
+# MQB Evo Gen 2: the radar's ACC lead (ACC_19) arrives, written by the radar interface, read by the car state (both run in
+# card): selfdrived tells the driver when openpilot longitudinal expects it and it has stopped
+RADAR_ACC_LEAD_STATE: dict[str, bool] = {"available": False}
 
 
 class CanBus(CanBusBase):

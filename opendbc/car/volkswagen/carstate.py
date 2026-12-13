@@ -6,7 +6,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
-                                                      CarControllerParams, VolkswagenFlags, RADAR_DISABLE_STATE
+                                                      CarControllerParams, VolkswagenFlags, RADAR_DISABLE_STATE, RADAR_ACC_LEAD_STATE
 from opendbc.car.volkswagen.speed_limit_manager import SpeedLimitManager
 from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
 
@@ -490,6 +490,14 @@ class CarState(CarStateBase, MadsCarState):
       if ret.cruiseState.speed > 90:
         ret.cruiseState.speed = 0
 
+    # Weather and the radar's lead, for openpilot's fog speed cap and radar lead rules (MQB Evo Gen 2): the rear fog light
+    # (Licht_hinten_01, 10 Hz on bus 0 with either harness; never on in the owner's drives so far), the wipers wiping
+    # (Gateway_72, set on the owner's rainy drive cb 20 % of the time), and whether the radar's ACC lead arrives
+    if self.CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+      ret_sp.rearFogLight = bool(pt_cp.vl["Licht_hinten_01"]["LH_Nebelschluss_aktiv"])
+      ret_sp.wipersActive = bool(pt_cp.vl["Gateway_72"]["Wischer_vorne_aktiv"])
+      ret_sp.radarLeadAvailable = bool(RADAR_ACC_LEAD_STATE["available"])
+
     # Speed Limit
     raining = pt_cp.vl["RLS_01"]["RS_Regenmenge"] > 0
     vze_04_values = cam_cp.vl["VZE_04"] if self.CP.flags & VolkswagenFlags.STOCK_VZE_PRESENT else {} # Traffic Sign Recognition
@@ -712,6 +720,9 @@ class CarState(CarStateBase, MadsCarState):
     ]
     if not (CP.flags & VolkswagenFlags.MQB_EVO_GEN2):
       pt_messages.append(("SMLS_01", 1))  # From Stalk Controls (not present on MQBevo Gen2)
+    else:
+      # the rear fog light, for openpilot's fog speed cap: read only, never a CAN error if it stops (NaN frequency)
+      pt_messages.append(("Licht_hinten_01", float('nan')))
     if CP.networkLocation == NetworkLocation.fwdCamera:
       if not (CP.flags & VolkswagenFlags.DISABLE_RADAR):
         pt_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)

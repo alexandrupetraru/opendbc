@@ -228,3 +228,6 @@ class CarStateSP:
   routeCurvatureDist: list[float] = auto_field()  # m
   routeCurvature: list[float] = auto_field()      # 1/m, signed (left > 0)
   streetType: int = auto_field()                  # current road: 0 unknown, 1 inside a built-up area, 2 outside, 3 motorway
+  rearFogLight: bool = auto_field()               # the rear fog light is on (only used in thick fog)
+  wipersActive: bool = auto_field()               # the front wipers are wiping (rain)
+  radarLeadAvailable: bool = auto_field()         # the radar's own lead reaches openpilot (VW MQB Evo Gen 2: ACC_19)

@@ -42,3 +42,27 @@ class TestTiguan(unittest.TestCase):
         result = tr.update(frame * .1, 20.)
       self.assertEqual(result, (20., 0.))
       self.assertIsNone(tr.update(time, distance))
+
+  def test_manual_profile(self):
+    from unittest.mock import patch
+    from opendbc.car.car_helpers import get_car
+    from opendbc.car.vin import VIN_UNKNOWN
+    from opendbc.car.volkswagen.tiguan import passive_profile
+    fp = gen_empty_fingerprint()
+    fp[0].update({0x86: 8, 0x9f: 8, 0xfc: 64, 0xfd: 8, 0x102: 48, 0x10b: 48, 0x12b: 8, 0x13d: 32, 0x3dc: 8, 0x520: 8})
+    fp[2].update({0x300: 48, 0xdb: 48})
+    fw = [structs.CarParams.CarFw(brand="volkswagen", ecu="fwdRadar", address=0x757, fwVersion=b'fixture')]
+    self.assertFalse(passive_profile(VIN_UNKNOWN, fw, fp, 2))
+    with patch('opendbc.car.volkswagen.values.is_shared_radar', return_value=True):
+      for mode in (0, 1, 3):
+        self.assertFalse(passive_profile(VIN_UNKNOWN, fw, fp, mode))
+      self.assertFalse(passive_profile('WAU00000000000000', fw, fp, 2))
+      self.assertFalse(passive_profile(VIN_UNKNOWN, fw * 2, fp, 2))
+      result = (None, fp, VIN_UNKNOWN, fw, structs.CarParams.FingerprintSource.can, True)
+      with patch('opendbc.car.car_helpers.fingerprint', return_value=result):
+        ci = get_car(None, None, None, True, False, tiguan_rx_harness=2)
+        self.assertTrue(ci.CP.passive and ci.CP.fuzzyFingerprint and ci.CP.dashcamOnly)
+        self.assertEqual(ci.CP.networkLocation, NetworkLocation.gateway)
+        self.assertEqual(ci.CP.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+      fp[0][0xfc] = 8
+      self.assertFalse(passive_profile(VIN_UNKNOWN, fw, fp, 2))

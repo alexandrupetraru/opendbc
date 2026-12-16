@@ -119,3 +119,19 @@ class TiguanState(CarStateBase):
       self.observation = None
       self.tracker.reset()
     return cs
+
+
+def passive_profile(vin, firmware, fingerprint, harness):
+  """Manual receive profile for an owner-selected harness with unavailable VIN.
+  Signal lengths identify a compatible layout only. They cannot establish vehicle identity.
+  """
+  from opendbc.car.vin import VIN_UNKNOWN
+  from opendbc.car.volkswagen.values import is_shared_radar
+  if harness not in (1, 2) or vin != VIN_UNKNOWN or len(firmware) != 1:
+    return False
+  fw = firmware[0]
+  if fw.address != 0x757 or fw.ecu != structs.CarParams.Ecu.fwdRadar or fw.brand != "volkswagen" or not is_shared_radar(fw.fwVersion):
+    return False
+  signatures = {0x86: 8, 0x9f: 8, 0xfc: 64, 0xfd: 8, 0x102: 48, 0x10b: 48, 0x12b: 8, 0x13d: 32, 0x3dc: 8, 0x520: 8}
+  ext = fingerprint[2 if harness == 2 else 0]
+  return all(fingerprint[0].get(a) == n for a, n in signatures.items()) and ext.get(0x300) == ext.get(0xdb) == 48

@@ -1,3 +1,4 @@
+import hashlib
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag, StrEnum
@@ -8,7 +9,7 @@ from opendbc.can import CANDefine
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import EcuAddrSubAddr, FwQueryConfig, Request, p16
-from opendbc.car.vin import Vin
+from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = structs.CarParams.Ecu
 NetworkLocation = structs.CarParams.NetworkLocation
@@ -230,6 +231,7 @@ class VolkswagenFlags(IntFlag):
   MLB = 8
   MEB = 16
   MEB_GEN2 = 128
+  MQB_EVO_GEN2 = 512
 
 
 @dataclass
@@ -470,6 +472,11 @@ class CAR(Platforms):
     chassis_codes={"5N", "AD", "AX", "BW"},
     wmis={WMI.VOLKSWAGEN_EUROPE_SUV, WMI.VOLKSWAGEN_MEXICO_SUV},
   )
+  # Passive research platform. Empty docs intentionally exclude it from the consumer support list.
+  VOLKSWAGEN_TIGUAN_MK3 = VolkswagenMQBPlatformConfig(
+    [], VolkswagenCarSpecs(wheelbase=2.681), chassis_codes={"CT"}, wmis={WMI.VOLKSWAGEN_EUROPE_SUV},
+    dbc_dict={Bus.pt: "vw_mqbevo_2024_generated"}, flags=VolkswagenFlags.MQB_EVO_GEN2,
+  )
   VOLKSWAGEN_TOURAN_MK2 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Volkswagen Touran 2016-23")],
     VolkswagenCarSpecs(wheelbase=2.79),
@@ -587,6 +594,10 @@ class CAR(Platforms):
   )
 
 
+def is_shared_radar(fw: bytes) -> bool:
+  return hashlib.sha256(fw).hexdigest() == "18fce3b3c881c5fe19fd9692c0f550d539ee7448178d8ae47d8c28b769623c4a"
+
+
 def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
   candidates = set()
 
@@ -603,6 +614,15 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
 
   for platform in CAR:
     valid_ecus = set()
+    if platform == CAR.VOLKSWAGEN_TIGUAN_MK3:
+      # Shared with A3 Mk4. Never register the radar alone as an exact platform fingerprint.
+      if is_valid_vin(vin) and vin_obj.wmi in platform.config.wmis and chassis_code in platform.config.chassis_codes:
+        radar = live_fw_versions.get((0x757, None), set())
+        if len(radar) == 1:
+          fw = next(iter(radar))
+          if fw in all_ecu_versions[(Ecu.fwdRadar, 0x757, None)] or is_shared_radar(fw):
+            candidates.add(platform)
+      continue
     for ecu in offline_fw_versions[platform]:
       addr = ecu[1:]
       if ecu[0] not in CHECK_FUZZY_ECUS:

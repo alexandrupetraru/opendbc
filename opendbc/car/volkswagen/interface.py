@@ -10,12 +10,22 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
   RadarInterface = RadarInterface
 
+  def __init__(self, CP):
+    if CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3:
+      from opendbc.car.volkswagen.tiguan import PassiveController, TiguanState
+      self.CarState = TiguanState
+      self.CarController = PassiveController
+    super().__init__(CP)
+
   DRIVABLE_GEARS = (structs.CarState.GearShifter.eco, structs.CarState.GearShifter.sport,
                     structs.CarState.GearShifter.manumatic)
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate: CAR, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "volkswagen"
+    if candidate == CAR.VOLKSWAGEN_TIGUAN_MK3:
+      from opendbc.car.volkswagen.tiguan import configure
+      return configure(ret, fingerprint)
     ret.radarUnavailable = Bus.radar not in DBC[candidate]
 
     if ret.flags & VolkswagenFlags.PQ:

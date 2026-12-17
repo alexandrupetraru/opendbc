@@ -1,10 +1,11 @@
 """MQB Evo Gen 2 receive path. Based on alexandrupetraru/opendbc 9c709c1c (MIT).
 Identification does not grant actuation. The factory controller remains in charge.
 """
-from opendbc.can import CANParser, CANDefine
+from opendbc.can import CANDefine
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase, CarStateBase
+from opendbc.car.volkswagen.tiguan_acc import FactoryAcc, TiguanParser
 from opendbc.car.volkswagen.values import DBC, NetworkLocation, TransmissionType, VolkswagenFlags
 from opendbc.car.volkswagen.lead_observer import AccLeadTracker, ACC_LEAD_STALE_S
 
@@ -44,8 +45,10 @@ class TiguanState(CarStateBase):
     super().__init__(CP)
     self.gear = 'Gateway_73' if CP.flags & VolkswagenFlags.ALT_GEAR else 'Getriebe_11'
     self.gears = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv[self.gear]['GE_Fahrstufe']
+    self.factory = FactoryAcc()
     self.tracker = AccLeadTracker()
     self.last_ns = 0
+    self.invalid_display_ns = 0
     self.observation = None
     self.curvature_meas = 0.
     self.lane_assist = (False, False)
@@ -54,7 +57,10 @@ class TiguanState(CarStateBase):
   @staticmethod
   def get_can_parsers(CP):
     dbc = DBC[CP.carFingerprint][Bus.pt]
-    return {Bus.pt: CANParser(dbc, [('Blinkmodi_02', 1)], 0), Bus.cam: CANParser(dbc, [], 2)}
+    pt = [('Blinkmodi_02', 1), ('Motor_51', 50), ('ESC_50', 50), ('ESC_51', 50), ('ESP_21', 50), ('VMM_02', 50)]
+    ext = [('ACC_18', 50), ('ACC_19', 16), ('AWV_03', 1)]
+    gateway = CP.networkLocation == NetworkLocation.gateway
+    return {Bus.pt: TiguanParser(dbc, pt if gateway else pt + ext, 0), Bus.cam: TiguanParser(dbc, ext if gateway else [], 2)}
 
   def update(self, can_parsers):
     pt, cam = can_parsers[Bus.pt], can_parsers[Bus.cam]
@@ -95,15 +101,15 @@ class TiguanState(CarStateBase):
     self.lane_assist = bool(lamps['LDW_Status_LED_gruen']), bool(lamps['LDW_Status_LED_gelb'])
     cs.stockAeb = bool(ext.vl['AWV_03']['AEB_Active'])
     cs.stockFcw = bool(ext.vl['AWV_03']['FCW_Active'])
-    status = v['Motor_51']['TSK_Status']
-    cs.cruiseState.available = status in (2, 3, 4, 5)
-    cs.cruiseState.enabled = status in (3, 4, 5)
-    cs.accFaulted = status in (6, 7)
-    cs.cruiseState.standstill = bool(v['ESP_21']['ESP_Haltebestaetigung'])
+    self.factory.update(pt, ext, cs)
+    ns = ext.ts_nanos['ACC_19']['Lead_Distance']
+    if not cs.cruiseState.available or not ext.can_valid or not ext.fresh('ACC_19', int(ACC_LEAD_STALE_S * 1000)):
+      self.invalid_display_ns = ext.now
+    display_valid = ns > self.invalid_display_ns
     acc = ext.vl['ACC_19']
-    cs.cruiseState.nonAdaptive = bool(acc['ACC_Limiter_Mode'])
+    cs.cruiseState.nonAdaptive = display_valid and bool(acc['ACC_Limiter_Mode'])
     speed = acc['ACC_Wunschgeschw_02'] * CV.KPH_TO_MS
-    cs.cruiseState.speed = speed if speed <= 90 else 0.
+    cs.cruiseState.speed = speed if display_valid and speed <= 90 else 0.
     events = []
     for key, name in [('Setzen', 'setCruise'), ('Wiederaufnahme', 'resumeCruise'), ('Hoch', 'accelCruise'), ('Runter', 'decelCruise')]:
       pressed = bool(v['GRA_ACC_01']['GRA_Tip_' + key])
@@ -111,13 +117,12 @@ class TiguanState(CarStateBase):
         events.append(structs.CarState.ButtonEvent(type=name, pressed=pressed))
       self.buttons[key] = pressed
     cs.buttonEvents = events
-    ns = ext.ts_nanos['ACC_19']['Lead_Distance']
-    if ns and ns != self.last_ns:
-      self.last_ns = ns
-      self.observation = self.tracker.update(ns * 1e-9, acc['Lead_Distance'])
-    if not ext.can_valid or pt.ts_nanos['ESC_51']['VL_Radgeschw'] - self.last_ns >= ACC_LEAD_STALE_S * 1e9:
+    if not display_valid or ns < self.last_ns:
       self.observation = None
       self.tracker.reset()
+    elif ns != self.last_ns:
+      self.observation = self.tracker.update(ns * 1e-9, acc['Lead_Distance'])
+    self.last_ns = ns
     return cs
 
 

@@ -170,6 +170,16 @@ class TiguanState(CarStateBase):
       self.button_states[button.event_type] = state
     return button_events
 
+  def update_button_enable(self, button_events):
+    if not self.CP.pcmCruise:
+      for button in button_events:
+        # Match Volkswagen's openpilot-long engagement: SET and RESUME engage
+        # on release, as enforced independently by the Panda safety hook.
+        if button.type in (structs.CarState.ButtonEvent.Type.setCruise,
+                           structs.CarState.ButtonEvent.Type.resumeCruise) and not button.pressed:
+          return True
+    return False
+
   def update_low_speed_alert(self, v_ego):
     if (self.CP.minSteerSpeed - 1e-3) > CarControllerParams.DEFAULT_MIN_STEER_SPEED and v_ego < (self.CP.minSteerSpeed + 1.):
       self.low_speed_alert = True

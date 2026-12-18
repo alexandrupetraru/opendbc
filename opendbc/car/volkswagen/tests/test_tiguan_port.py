@@ -151,6 +151,22 @@ class TestTiguanLongStateMachine(unittest.TestCase):
     self.assertEqual((accel, hold, braking, leaving, held), (0.3, mebcan.ACC_HMS_NO_REQUEST, False, False, False))
 
 
+class TestTiguanButtonEnable(unittest.TestCase):
+  def test_set_and_resume_engage_on_release(self):
+    state = CarInterface(gateway_cp()).CS
+    button_type = structs.CarState.ButtonEvent.Type
+
+    for kind in (button_type.setCruise, button_type.resumeCruise):
+      self.assertFalse(state.update_button_enable([structs.CarState.ButtonEvent(type=kind, pressed=True)]))
+      self.assertTrue(state.update_button_enable([structs.CarState.ButtonEvent(type=kind, pressed=False)]))
+
+    for kind in (button_type.accelCruise, button_type.decelCruise):
+      self.assertFalse(state.update_button_enable([structs.CarState.ButtonEvent(type=kind, pressed=False)]))
+
+    stock_state = CarInterface(gateway_cp(alpha_long=False)).CS
+    self.assertFalse(stock_state.update_button_enable([structs.CarState.ButtonEvent(type=button_type.setCruise, pressed=False)]))
+
+
 class TestTiguanController(unittest.TestCase):
   def setUp(self):
     self.cp = gateway_cp()

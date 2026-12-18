@@ -313,14 +313,21 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     # **** Stock ACC Button Controls **************************************** #
 
+    if CS.gateway_acc_fault:
+      # Require a fresh stable target without discarding guards on earlier button presses.
+      self.target_stable = 0
+      self.target_last = None
+
     gra_send_ready = CS.gra_stock_values["COUNTER"] != self.gra_acc_counter_last
     if gra_send_ready:
       bus_send = self.CAN.pt if self.CP.flags & VolkswagenFlags.PQ else self.CAN.ext
       if self.CP.pcmCruise:
-        if CC.cruiseControl.cancel or CC.cruiseControl.resume:
+        # A stale resume or speed step must not reach a faulted radar. Keep cancel available.
+        resume = CC.cruiseControl.resume and not CS.gateway_acc_fault
+        if CC.cruiseControl.cancel or resume:
           can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, bus_send, CS.gra_stock_values,
-                                                               cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
-        else: # Intelligent Cruise Button Management
+                                                               cancel=CC.cruiseControl.cancel, resume=resume))
+        elif not CS.gateway_acc_fault:  # Intelligent Cruise Button Management
           can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CC_SP, CS, self.packer_pt, self.frame, bus_send))
 
     new_actuators = actuators.as_builder()

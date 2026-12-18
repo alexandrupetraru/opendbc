@@ -74,6 +74,7 @@ class _RecordingVL(dict):
 class _RecordingParser:
   def __init__(self, seen: set, presets: dict):
     self.vl = _RecordingVL(seen, presets)
+    self.vl_all = defaultdict(lambda: defaultdict(list))
 
 
 def _le_signal(dat: bytes, sig) -> int:
@@ -819,6 +820,23 @@ class TestGatewayHarness(unittest.TestCase):
         assert seen[Bus.cam] <= on_can2, seen[Bus.cam] - on_can2
         assert not seen[Bus.pt] & on_can2, seen[Bus.pt] & on_can2
 
+  def test_tiguan_uses_vmm_hold_not_esp_21(self):
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, alpha_long=True)
+    setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": "1"}])
+    CS = CarState(CP, CP_SP, CP_IC)
+    presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 2},
+               "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}, "ESC_50": {"Motion_State": 3},
+               "VMM_02": {"ESP_Hold": 0}, "ESP_21": {"ESP_Haltebestaetigung": 1}}
+    parsers = {bus: _RecordingParser(set(), presets) for bus in (Bus.pt, Bus.cam, Bus.alt)}
+    CS.update(parsers)
+    assert CS.esp_standstill and not CS.esp_hold_confirmation
+
+    parsers[Bus.pt].vl["VMM_02"]["ESP_Hold"] = 1
+    parsers[Bus.pt].vl["ESP_21"]["ESP_Haltebestaetigung"] = 0
+    CS.update(parsers)
+    assert CS.esp_hold_confirmation
+
 
 class TestGen2RadarConstants(unittest.TestCase):
   """The owner's Tiguan Mk3 on the gateway harness, 2026-12-11 (route e7)."""
@@ -861,6 +879,82 @@ class TestGen2RadarConstants(unittest.TestCase):
           ret, _, _ = CS.update({bus: _RecordingParser(seen[bus], presets) for bus in seen})
           assert not ret.accFaulted
         assert "AWV_03" in seen[Bus.cam]  # still read: stock FCW / AEB come from it
+
+  def test_factory_radar_fault_with_healthy_drivetrain(self):
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    for alpha_long in (False, True):
+      for gateway in (False, True):
+        with self.subTest(alpha_long=alpha_long, gateway=gateway):
+          CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, alpha_long=alpha_long)
+          setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": str(int(gateway))}])
+          CS = CarState(CP, CP_SP, CP_IC)
+          presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 2},
+                     "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}}
+          parsers = {bus: _RecordingParser(set(), presets) for bus in (Bus.pt, Bus.cam, Bus.alt)}
+          # Never interpret a PT echo as the radar. Also cover multiple frames in one parser cycle.
+          parsers[Bus.pt].vl["ACC_18"]["ACC_Status_ACC"] = 7
+          for batch, fault in [([2], False), ([6], True), ([], True), ([2], False), ([6, 2], True), ([2], False),
+                               ([7, 2], True), ([2], True)]:
+            if batch:
+              parsers[Bus.cam].vl["ACC_18"]["ACC_Status_ACC"] = batch[-1]
+            parsers[Bus.cam].vl_all["ACC_18"] = {"ACC_Status_ACC": batch}
+            ret, _, _ = CS.update(parsers)
+            assert ret.accFaulted == (gateway and fault), batch
+
+  def test_gateway_fault_inhibits_requests_and_buttons(self):
+    from opendbc.car.volkswagen.carcontroller import CarController
+    from opendbc.sunnypilot.car.interfaces import setup_interfaces
+    for alpha in (True, False):
+      for status in (6, 7):
+        with self.subTest(alpha=alpha, status=status):
+          CP, CP_SP, CP_IC = _gen2_car_params(CAR.VOLKSWAGEN_TIGUAN_MK3, alpha_long=alpha)
+          setup_interfaces(CarInterface, CP, CP_SP, [{"VolkswagenGatewayHarness": "1"}])
+          CS = CarState(CP, CP_SP, CP_IC)
+          presets = {"QFK_01": {"LatCon_HCA_Status": next(iter(CS.CCP.hca_status_values))}, "Motor_51": {"TSK_Status": 3},
+                     "Motor_54": {"Engine_On": 1}, "Airbag_02": {"AB_Gurtschloss_FA": 3}, "ACC_18": {"ACC_Status_ACC": status}}
+          parsers = {bus: _RecordingParser(set(), presets) for bus in (Bus.pt, Bus.cam, Bus.alt)}
+          CS.out, CS.out_sp, CS.out_ic = CS.update(parsers)
+          controller = CarController(DBC[CP.carFingerprint], CP, CP_SP, CP_IC)
+          CS.out.cruiseState.enabled = True
+          controller.target_stable = 10
+          controller.target_last = 80
+          controller.up_blocked_until = 100
+          buttons = DBCFile(DBC[CP.carFingerprint][Bus.pt]).name_to_msg["GRA_ACC_01"]
+          for i, (resume, cancel) in enumerate(((True, False), (False, False), (True, True))):
+            CC = structs.CarControl.new_message(enabled=True, longActive=True)
+            CC.actuators.accel = 0.6
+            CC.actuators.longControlState = "pid"
+            CC.cruiseControl.resume = resume
+            CC.cruiseControl.cancel = cancel
+            sp = structs.CarControlSP()
+            sp.intelligentCruiseButtonManagement.sendButton = "increase"
+            CS.gra_stock_values["COUNTER"] = i + 1
+            controller.frame = 120 + i * CS.CCP.ACC_CONTROL_STEP
+            _, sends = controller.update(CC.as_reader(), sp, structs.CarControlIC(), CS, controller.frame * 10 ** 7)
+            assert controller.target_stable == 0 and controller.target_last is None
+            assert controller.up_blocked_until == 100
+            requests = [data for addr, data, bus in sends if addr == 0x14d]
+            presses = [data for addr, data, bus in sends if addr == buttons.address]
+            assert len(requests) == int(alpha)
+            if alpha:
+              fields = self._decode(CP.carFingerprint, requests[0])
+              assert fields["ACC_Status_ACC"] == 6 and abs(fields["ACC_Sollbeschleunigung_02"] - CS.CCP.ACCEL_INACTIVE) < 0.01
+              assert fields["ACC_AKTIV_regelt"] == 0
+              assert not any(fields[k] for k in ("ACC_Anfahren", "ACC_Anhalten", "ACC_StartStopp_Info"))
+            assert len(presses) == int(not alpha and cancel)
+            if presses:
+              assert _le_signal(presses[0], buttons.sigs["GRA_Abbrechen"]) == 1
+              assert _le_signal(presses[0], buttons.sigs["GRA_Tip_Wiederaufnahme"]) == 0
+
+          if not alpha and status == 6:
+            # Positive control. Under otherwise identical conditions the speed press is eligible.
+            CS.gateway_acc_fault = False
+            CS.out.accFaulted = False
+            CS.gra_stock_values["COUNTER"] += 1
+            CC.cruiseControl.cancel = False
+            CC.cruiseControl.resume = False
+            _, sends = controller.update(CC.as_reader(), sp, structs.CarControlIC(), CS, controller.frame * 10 ** 7)
+            assert any(addr == buttons.address for addr, data, bus in sends)
 
 
 class TestCarStateOwnButtonEcho(unittest.TestCase):

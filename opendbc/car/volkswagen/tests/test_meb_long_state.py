@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import unittest
 
 from opendbc.can import CANPacker
+from opendbc.can.dbc import DBC as DBCFile
 from opendbc.car import Bus, structs
 from opendbc.car.volkswagen import mebcan
 from opendbc.car.volkswagen.values import CAR, DBC, CarControllerParams
@@ -40,7 +41,7 @@ class TestMebLongStateMachine(unittest.TestCase):
       gasPressed=gas_pressed,
       brakePressed=brake_pressed,
     )
-    return SimpleNamespace(out=out, esp_hold_confirmation=esp_hold, esp_standstill=esp_standstill)
+    return SimpleNamespace(out=out, gateway_acc_fault=False, esp_hold_confirmation=esp_hold, esp_standstill=esp_standstill)
 
   @staticmethod
   def make_car_control(enabled=True, long_active=True, override=False, long_state=LongCtrlState.pid):
@@ -50,6 +51,95 @@ class TestMebLongStateMachine(unittest.TestCase):
       cruiseControl=SimpleNamespace(override=override),
       actuators=SimpleNamespace(longControlState=long_state),
     )
+
+  def test_tiguan_gateway_radar_fault_inhibits_stale_long_request(self):
+    state = self.make_state_machine(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = self.make_car_state()
+    CC = self.make_car_control()
+    assert state.update(CS, CC, 0.6)[0] == 0.6
+    CS.out.accFaulted = CS.gateway_acc_fault = True
+    CS.esp_hold_confirmation = CS.esp_standstill = True
+    accel, status, hold, stopping, starting, held = state.update(CS, CC, 0.6)
+    assert not state.acc_enabled and accel == state.CCP.ACCEL_INACTIVE
+    assert status == 6 and hold == state.acc_hold_type_vals["LOESEN_UEBER_RAMPE"]
+    assert not (stopping or starting or held)
+
+  def test_tiguan_long_stop_waits_for_confirmed_hold_before_anfahren(self):
+    state = self.make_state_machine(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = self.make_car_state(v_ego=0.4)
+    CC = self.make_car_control(long_state=LongCtrlState.stopping)
+
+    accel, _, hold, braking, starting, held = state.update(CS, CC, -0.5)
+    assert accel == -0.5 and hold == mebcan.ACC_HMS_HOLD and braking and not starting and not held
+
+    # At standstill the factory controller clears ACC_Anhalten and stops applying negative accel before
+    # VMM_02.ESP_Hold confirms the hold.
+    CS.out.vEgo = 0.0
+    CS.esp_standstill = True
+    accel, _, hold, braking, starting, held = state.update(CS, CC, -0.5)
+    assert accel == state.CCP.ACCEL_INACTIVE and hold == mebcan.ACC_HMS_HOLD
+    assert not braking and not starting and held
+
+    # A planner restart before VMM confirms must keep HALTEN, not skip directly to RAMP/positive accel.
+    CC.actuators.longControlState = LongCtrlState.pid
+    accel, _, hold, braking, starting, held = state.update(CS, CC, 0.3)
+    assert accel == state.CCP.ACCEL_INACTIVE and hold == mebcan.ACC_HMS_HOLD
+    assert not braking and not starting and held
+
+    CS.esp_hold_confirmation = True
+    accel, _, hold, braking, starting, held = state.update(CS, CC, 0.3)
+    assert accel == 0.3 and hold == mebcan.ACC_HMS_RELEASE and starting and not braking and not held
+
+    # ANFAHREN persists until ESC_50 reports motion; the hold manager clears ESP_Hold as soon as it is sent.
+    CS.esp_hold_confirmation = False
+    _, _, hold, _, starting, _ = state.update(CS, CC, 0.3)
+    assert hold == mebcan.ACC_HMS_RELEASE and starting
+
+    CS.esp_standstill = False
+    CS.out.vEgo = 0.2
+    accel, _, hold, braking, starting, _ = state.update(CS, CC, 0.3)
+    assert accel == 0.3 and hold == mebcan.ACC_HMS_RAMP_RELEASE
+    assert not braking and not starting
+
+  def test_tiguan_initial_standstill_engagement_keeps_existing_launch_path(self):
+    state = self.make_state_machine(CAR.VOLKSWAGEN_TIGUAN_MK3)
+    CS = self.make_car_state(v_ego=0.0, esp_standstill=True)
+    CC = self.make_car_control(long_state=LongCtrlState.pid)
+
+    accel, _, hold, braking, starting, held = state.update(CS, CC, 0.3)
+    assert accel == 0.3 and hold == mebcan.ACC_HMS_NO_REQUEST
+    assert not braking and not starting and not held
+
+  def test_tiguan_acc_18_matches_factory_hold_and_launch_fields(self):
+    CP = SimpleNamespace(carFingerprint=CAR.VOLKSWAGEN_TIGUAN_MK3, flags=CAR.VOLKSWAGEN_TIGUAN_MK3.config.flags)
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    acc18 = DBCFile(DBC[CP.carFingerprint][Bus.pt]).name_to_msg["ACC_18"]
+
+    def decode(data):
+      raw = int.from_bytes(data, "little")
+      return {name: ((raw >> sig.start_bit) & ((1 << sig.size) - 1)) * sig.factor + sig.offset
+              for name, sig in acc18.sigs.items()}
+
+    _, data, _ = mebcan.create_acc_accel_control(
+      packer, 0, CP, 2, True, 4.0, 4.0, 0.5, 0.5, mebcan.ACCEL_INACTIVE,
+      mebcan.ACC_CTRL_ACTIVE, mebcan.ACC_HMS_HOLD, False, False, True, 0.0, False,
+    )[0]
+    sigs = decode(data)
+    assert sigs["ACC_Anforderung_HMS"] == mebcan.ACC_HMS_HOLD
+    assert sigs["ACC_Anhalten"] == 0 and sigs["ACC_Anfahren"] == 0
+    assert abs(sigs["ACC_Sollbeschleunigung_02"] - mebcan.ACCEL_INACTIVE) < 0.01
+    assert sigs["ACC_AKTIV_regelt"] == 0
+    assert all(sigs[k] == 0 for k in ("ACC_zul_Regelabw_unten", "ACC_zul_Regelabw_oben",
+                                      "ACC_neg_Sollbeschl_Grad_02", "ACC_pos_Sollbeschl_Grad_02"))
+
+    _, data, _ = mebcan.create_acc_accel_control(
+      packer, 0, CP, 2, True, 4.0, 4.0, 0.5, 0.5, 0.2,
+      mebcan.ACC_CTRL_ACTIVE, mebcan.ACC_HMS_RELEASE, False, True, False, 0.0, False,
+    )[0]
+    sigs = decode(data)
+    assert sigs["ACC_Anforderung_HMS"] == mebcan.ACC_HMS_RELEASE
+    assert sigs["ACC_Anfahren"] == 0 and abs(sigs["ACC_Sollbeschleunigung_02"] - 0.2) < 0.01
+    assert sigs["ACC_AKTIV_regelt"] == 0
 
   def test_disengage_clears_actionable_bits(self):
     for platform in self.PLATFORMS:

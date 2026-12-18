@@ -5,7 +5,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
+from opendbc.car.volkswagen.values import CAR, DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
                                                       CarControllerParams, VolkswagenFlags, RADAR_DISABLE_STATE, RADAR_ACC_LEAD_STATE
 from opendbc.car.volkswagen.speed_limit_manager import SpeedLimitManager
 from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
@@ -25,6 +25,8 @@ class CarState(CarStateBase, MadsCarState):
     self.frame = 0
     self.eps_init_complete = False
     self.cruise_recovery_timer = 0
+    self.gateway_acc_fault = False
+    self.gateway_acc_latched = False
     self.CCP = CarControllerParams(CP)
     self.button_states = {button.event_type: False for button in self.CCP.BUTTONS}
     self.esp_hold_confirmation = False
@@ -422,7 +424,13 @@ class CarState(CarStateBase, MadsCarState):
       # Gen 1 has a standstill bit: reading "Standstill" there raised on every frame
       esc_50 = pt_cp.vl["ESC_50"]
       self.esp_standstill = bool(esc_50["Standstill"]) if "Standstill" in esc_50 else esc_50["Motion_State"] == 3
-      self.esp_hold_confirmation = bool(pt_cp.vl["ESP_21"]["ESP_Haltebestaetigung"])
+      if self.CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3:
+        # ESP_21.ESP_Haltebestaetigung was clear on every frame of 225,265 factory ACC_18 frames across three stock
+        # camera-harness Tiguan Mk3 drives. VMM_02.ESP_Hold asserted during stationary HALTEN and cleared when
+        # ANFAHREN began, so it is the hold-manager confirmation observed on this model.
+        self.esp_hold_confirmation = bool(pt_cp.vl["VMM_02"]["ESP_Hold"])
+      else:
+        self.esp_hold_confirmation = bool(pt_cp.vl["ESP_21"]["ESP_Haltebestaetigung"])
     else:
       self.esp_standstill = pt_cp.vl["ESC_50"]["Motion_State"] == 3
       if self.CP.flags & VolkswagenFlags.MEB_GEN2:
@@ -467,10 +475,21 @@ class CarState(CarStateBase, MadsCarState):
     else:
       transient_inhibit = engine_off or (ret.parkingBrake and not drive_mode) or ret.brakePressed
       recovery_frames = 300
+    # On the Tiguan gateway the factory radar on CAN 2 can report a fault while TSK stays
+    # ready, even with Alpha off. Do not mask an explicit radar error with TSK's recovery filter.
+    if (self.CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3 and self.CP.networkLocation == NetworkLocation.gateway and
+        not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR)):
+      status = ext_cp.vl["ACC_18"]["ACC_Status_ACC"]
+      batch = ext_cp.vl_all["ACC_18"]["ACC_Status_ACC"]
+      # Catch a short fault even if another frame follows it in this cycle. Keep the
+      # irreversible error latched for the lifetime of this CarState instance.
+      self.gateway_acc_latched |= status == 7 or 7 in batch
+      self.gateway_acc_fault = self.gateway_acc_latched or status == 6 or 6 in batch
+
     ret.accFaulted = (self.update_acc_fault(tsk_faulted,
                                             transient_inhibit=transient_inhibit,
                                             recovery_frames=recovery_frames) or
-                      aeb_unavailable)
+                      self.gateway_acc_fault or aeb_unavailable)
 
     radar_disable_failed = bool(RADAR_DISABLE_STATE["error"] and self.CP.flags & VolkswagenFlags.DISABLE_RADAR)
     ret_ic.radarDisableFailed = radar_disable_failed

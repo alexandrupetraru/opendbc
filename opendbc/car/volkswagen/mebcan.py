@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from opendbc.can import CANDefine
 from opendbc.car import Bus, structs
 from opendbc.car.volkswagen.mebutils import map_speed_to_acc_tempolimit
-from opendbc.car.volkswagen.values import DBC, VolkswagenFlags
+from opendbc.car.volkswagen.values import CAR, DBC, VolkswagenFlags
 from opendbc.car.volkswagen.speed_limit_manager import PSD_TYPE_CURV_SPEED
 from opendbc.car.common.conversions import Conversions as CV
 
@@ -166,6 +166,7 @@ class MebLongStateMachine:
   HOLD_RELEASE_SPEED = 5 * CV.KPH_TO_MS
 
   def __init__(self, CP, CCP):
+    self.tiguan_mk3 = CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3
     self.CCP = CCP
     self.RAMP_FRAMES = 10 // CCP.ACC_CONTROL_STEP  # 100 ms
 
@@ -177,6 +178,11 @@ class MebLongStateMachine:
 
     self.prev_acc_hold_type = self.acc_hold_type_vals['KEINE_ANFORDERUNG']  # no request
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']  # last acc status, read by HUD msg
+
+  def _holding_complete(self, CS) -> bool:
+    # On the Tiguan Mk3, factory ACC clears its stopping command at ESC standstill and lets VMM_02.ESP_Hold assert;
+    # ESP_21.ESP_Haltebestaetigung stayed clear on every factory frame. Other platforms keep the existing signal.
+    return CS.esp_standstill if self.tiguan_mk3 else CS.esp_hold_confirmation
 
   def _get_acc_status(self, CS, CC) -> int:
     # stateless
@@ -200,6 +206,10 @@ class MebLongStateMachine:
     # HMS_Status leaves holding as soon as we send anfahren, so keep driving off until we leave standstill
     driving_off = self.prev_acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and CS.esp_standstill
     starting = CC.actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or driving_off)
+    # MQB Evo Gen 2's hold manager confirms through VMM_02.ESP_Hold after braking is released at standstill.
+    # Do not skip HALTEN -> ANFAHREN when the planner asks to leave before that confirmation arrives.
+    waiting_for_hold = (self.tiguan_mk3 and self.prev_acc_hold_type == self.acc_hold_type_vals['HALTEN'] and
+                        CC.actuators.longControlState == LongCtrlState.pid and CS.esp_standstill and not starting)
     long_active = CC.longActive and not CS.out.accFaulted  # catches it one frame earlier, not sure if needed
 
     if not long_active:
@@ -215,7 +225,7 @@ class MebLongStateMachine:
       was_engaged = self.disengage_ramp_counter == self.RAMP_FRAMES
       self.disengage_ramp_counter = self.RAMP_FRAMES  # prep ramp if we disengage
 
-      if stopping:
+      if stopping or waiting_for_hold:
         acc_hold_type = self.acc_hold_type_vals['HALTEN']  # stopping/stopped, allowed at any time
       elif starting:
         acc_hold_type = self.acc_hold_type_vals['ANFAHREN']  # resume after reaching full stop
@@ -237,14 +247,15 @@ class MebLongStateMachine:
     acc_status = self._get_acc_status(CS, CC)
     acc_hold_type = self._get_hold_type(CS, CC)
 
-    # transition to inactive accel and jerks as soon as we enter ESP standstill
+    # Transition to inactive accel and jerks as soon as we enter ESP standstill. On MQB Evo Gen 2 the factory
+    # controller removes ACC_Anhalten and acceleration before VMM_02.ESP_Hold asserts; VMM then confirms the hold.
     requesting_hold = acc_hold_type == self.acc_hold_type_vals['HALTEN']
-    held = requesting_hold and CS.esp_hold_confirmation
+    held = requesting_hold and self._holding_complete(CS)
     if not CC.enabled or held:
       accel = self.CCP.ACCEL_INACTIVE
 
     # hold requested but the car hasn't reached standstill yet
-    braking_to_stop = requesting_hold and not CS.esp_hold_confirmation
+    braking_to_stop = requesting_hold and not self._holding_complete(CS)
 
     # driving off from a hold
     leaving_standstill = acc_hold_type == self.acc_hold_type_vals['ANFAHREN']
@@ -268,15 +279,16 @@ class SunnypilotMebLongStateMachine(MebLongStateMachine):
     self.acc_enabled = False
 
   def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool, bool]:
-    # Keep the upstream state machine unchanged except while stock AEB is active.
-    self.acc_enabled = CC.enabled and not CS.out.stockAeb
-    effective_cc = CC if not CS.out.stockAeb else SimpleNamespace(
+    # A previous control request can still be active in the cycle that detects the fault.
+    inhibited = CS.out.stockAeb or CS.gateway_acc_fault
+    self.acc_enabled = CC.enabled and not inhibited
+    effective_cc = CC if not inhibited else SimpleNamespace(
       enabled=False, longActive=False, cruiseControl=CC.cruiseControl, actuators=CC.actuators,
     )
     accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill = super().update(
       CS, effective_cc, accel,
     )
-    held = acc_hold_type == self.acc_hold_type_vals['HALTEN'] and CS.esp_hold_confirmation
+    held = acc_hold_type == self.acc_hold_type_vals['HALTEN'] and self._holding_complete(CS)
     return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held
 
 
@@ -307,11 +319,13 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
     "ACC_zul_Regelabw_oben":      upper_control_limit if acc_control in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE) and not full_stop_no_start else 0,
     "ACC_neg_Sollbeschl_Grad_02": lower_jerk if acc_control in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE) and not full_stop_no_start else 0,
     "ACC_pos_Sollbeschl_Grad_02": upper_jerk if acc_control in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE) and not full_stop_no_start else 0,
-    "ACC_Anfahren":               leaving_standstill,
+    # Tiguan Gen 2 stock sets only ACC_Anforderung_HMS=ANFAHREN; its separate ACC_Anfahren bit stayed 0 on all
+    # 225,265 factory ACC_18 frames. Other platforms retain the existing separate-bit behavior.
+    "ACC_Anfahren":               0 if CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3 else int(leaving_standstill),
     "ACC_Anhalten":               braking_to_stop,
     "ACC_Anhalteweg":             terminal_rollout if braking_to_stop else 20.46,
     "ACC_Anforderung_HMS":        acc_hold_type,
-    "ACC_AKTIV_regelt":           1 if acc_control == ACC_CTRL_ACTIVE else 0,
+    "ACC_AKTIV_regelt":           0,  # always zero on stock ACC_18; ACC_Status_ACC carries regulation state
     "Speed":                      speed,
     "SET_ME_0XFE":                0xFE,
     "SET_ME_0X1":                 0x1,

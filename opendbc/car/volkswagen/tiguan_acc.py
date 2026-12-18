@@ -89,8 +89,14 @@ class FactoryAcc:
     # determines whether controls may rely on the message.
     self.radar_batch = list(ext.vl_all['ACC_18']['ACC_Status_ACC'])
     self.tsk_batch = list(pt.vl_all['Motor_51']['TSK_Status'])
-    self.radar = self.radar_batch[-1] if self.radar_batch else None
-    self.tsk = self.tsk_batch[-1] if self.tsk_batch else None
+    # Panda can deliver ACC_18 and Motor_51 in alternating CAN packets. Use
+    # the parser's persistent fresh value when this packet has only one.
+    self.radar = self.radar_batch[-1] if self.radar_batch else (
+      ext.vl['ACC_18']['ACC_Status_ACC'] if radar_fresh else None
+    )
+    self.tsk = self.tsk_batch[-1] if self.tsk_batch else (
+      pt.vl['Motor_51']['TSK_Status'] if tsk_fresh else None
+    )
     self.complete = radar_fresh and tsk_fresh and self.radar is not None and self.tsk is not None
     self.disagree = self.complete and self.radar != self.tsk
 

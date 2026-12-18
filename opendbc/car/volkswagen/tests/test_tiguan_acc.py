@@ -22,9 +22,14 @@ class TestFactoryAcc(unittest.TestCase):
   def tick(self, ms, *frames):
     return self.ci.update([(1_000_000_000 + ms * 1_000_000, list(frames))])
 
+  def acc(self, radar=3, hold=0):
+    return self.msg('ACC_18', self.bus, {'ACC_Status_ACC': radar, 'ACC_Anforderung_HMS': hold})
+
+  def tsk(self, tsk=3):
+    return self.msg('Motor_51', 0, {'TSK_Status': tsk})
+
   def pair(self, radar=3, tsk=3, hold=0):
-    return (self.msg('ACC_18', self.bus, {'ACC_Status_ACC': radar, 'ACC_Anforderung_HMS': hold}),
-            self.msg('Motor_51', 0, {'TSK_Status': tsk}))
+    return (self.acc(radar, hold), self.tsk(tsk))
 
   def _corrupt_first_byte(self, frame):
     addr, data, bus = frame
@@ -161,6 +166,33 @@ class TestFactoryAcc(unittest.TestCase):
     self.assertTrue(cs.cruiseState.enabled)
     cs = self.tick(160, *self.pair(radar=3, tsk=5))
     self.assertTrue(cs.cruiseState.available and cs.cruiseState.enabled and cs.carNotReady)
+
+  def test_split_acc18_and_tsk_packets_stay_complete(self):
+    self.setup_bus(2, alpha_long=True)
+    acc, tsk = self.pair(radar=2, tsk=2)
+    cs = self.tick(0, acc, tsk)
+    self.assertTrue(cs.cruiseState.available)
+
+    for frame in range(10):
+      packet = self.acc(2) if frame % 2 == 0 else self.tsk(2)
+      cs = self.tick(20 + frame * 20, packet)
+      self.assertTrue(self.ci.CS.factory.complete, frame)
+      self.assertEqual((self.ci.CS.factory.radar, self.ci.CS.factory.tsk), (2, 2))
+      self.assertTrue(cs.cruiseState.available)
+      self.assertFalse(cs.accFaulted or cs.carNotReady)
+
+  def test_split_packets_still_fault_when_one_source_goes_stale(self):
+    for stale in ('radar', 'tsk'):
+      with self.subTest(stale=stale):
+        self.setup_bus(2, alpha_long=True)
+        acc, tsk = self.pair(radar=2, tsk=2)
+        self.tick(0, acc, tsk)
+        frame = self.acc(2) if stale == 'tsk' else self.tsk(2)
+        self.assertFalse(self.tick(40, frame).accFaulted)
+        frame = self.acc(2) if stale == 'tsk' else self.tsk(2)
+        cs = self.tick(130, frame)
+        self.assertFalse(self.ci.CS.factory.complete)
+        self.assertTrue(cs.accFaulted and cs.carNotReady)
 
   def test_rejection_and_age(self):
     for corruption in ('short', 'long', 'checksum'):

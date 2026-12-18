@@ -3,15 +3,19 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.volkswagen.interface import CarInterface
+from opendbc.car.volkswagen.tiguan import apply_manual_profile
+from opendbc.car.volkswagen.tiguan_acc import FactoryAcc
 from opendbc.car.volkswagen.values import CAR, DBC, NetworkLocation
 
 
 class TestFactoryAcc(unittest.TestCase):
-  def setup_bus(self, bus):
+  def setup_bus(self, bus, alpha_long=False):
     self.bus = bus
     model = CAR.VOLKSWAGEN_TIGUAN_MK3
     cp = CarInterface.get_params(model, gen_empty_fingerprint(), [], False, False, False)
     cp.networkLocation = NetworkLocation.gateway if bus == 2 else NetworkLocation.fwdCamera
+    if alpha_long:
+      self.assertTrue(apply_manual_profile(cp, 2, True))
     self.ci = CarInterface(cp)
     self.msg = CANPacker(DBC[model][Bus.pt]).make_can_msg
 
@@ -21,6 +25,26 @@ class TestFactoryAcc(unittest.TestCase):
   def pair(self, radar=3, tsk=3, hold=0):
     return (self.msg('ACC_18', self.bus, {'ACC_Status_ACC': radar, 'ACC_Anforderung_HMS': hold}),
             self.msg('Motor_51', 0, {'TSK_Status': tsk}))
+
+  def _corrupt_first_byte(self, frame):
+    addr, data, bus = frame
+    return addr, bytes([data[0] ^ 0x01]) + bytes(data[1:]), bus
+
+  def tick_tsk(self, ms, tsk=7, engine_on=1, brake=0, epb=0):
+    return self.tick(
+      ms,
+      self.msg('ACC_18', self.bus, {'ACC_Status_ACC': 3}),
+      self.msg('Motor_51', 0, {'TSK_Status': tsk}),
+      self.msg('Motor_54', 0, {'Engine_On': engine_on}),
+      self.msg('Motor_14', 0, {'MO_Fahrer_bremst': brake}),
+      self.msg('ESC_50', 0, {'EPB_Status': epb}),
+    )
+
+  def tick_condition(self, ms, condition):
+    engine_on = 0 if condition == 'engine_off' else 1
+    brake = 1 if condition == 'brake' else 0
+    epb = 4 if condition == 'parking' else 0
+    return self.tick_tsk(ms, tsk=7, engine_on=engine_on, brake=brake, epb=epb)
 
   def test_status_sources_and_recovery(self):
     for bus in (0, 2):
@@ -37,23 +61,26 @@ class TestFactoryAcc(unittest.TestCase):
       self.assertTrue(self.tick(0, *self.pair(6, 3)).accFaulted)
       self.assertFalse(self.tick(20, *self.pair(2, 2)).accFaulted)
 
-      for i, (radar, tsk) in enumerate(((3, 7), (6, 2), (2, 6))):
-        t = 200 + i * 200
-        other = self.msg('ACC_18', 2 - bus, {'ACC_Status_ACC': 3})
-        cs = self.tick(t, *self.pair(radar, tsk), other, (333, other[1], 128))
-        self.assertTrue(cs.accFaulted and self.ci.CS.factory.disagree)
-        self.assertFalse(cs.cruiseState.available or cs.cruiseState.enabled)
-        self.assertTrue(self.tick(t + 100).accFaulted)
-        self.assertFalse(self.ci.CS.factory.complete)
-        self.assertFalse(self.tick(t + 120, *self.pair(2, 2)).accFaulted)
-        self.assertTrue(self.tick(t + 140, *self.pair()).cruiseState.enabled)
+      self.setup_bus(bus)
+      other = self.msg('ACC_18', 2 - bus, {'ACC_Status_ACC': 3})
+      cs = self.tick(200, *self.pair(6, 2), other, (333, other[1], 128))
+      self.assertTrue(cs.accFaulted and self.ci.CS.factory.disagree)
+      self.assertFalse(cs.cruiseState.available or cs.cruiseState.enabled)
+      self.assertTrue(self.tick(300).accFaulted)
+      self.assertFalse(self.ci.CS.factory.complete)
+      self.assertFalse(self.tick(320, *self.pair(2, 2)).accFaulted)
+      self.assertTrue(self.tick(340, *self.pair()).cruiseState.enabled)
 
   def test_standby_and_shutoff_are_not_regulation(self):
     self.setup_bus(2)
-    for i, (a, t, available) in enumerate(((1, 3, False), (2, 3, True), (3, 2, True), (5, 3, False), (3, 5, False))):
+    cases = ((1, 3, False, False, False), (2, 3, True, False, False), (3, 2, True, False, False),
+             (5, 3, False, False, False), (3, 5, True, True, True))
+    for i, (a, t, available, enabled, not_ready) in enumerate(cases):
       cs = self.tick(i * 20, *self.pair(a, t))
       self.assertEqual(cs.cruiseState.available, available)
-      self.assertFalse(cs.cruiseState.enabled or cs.accFaulted)
+      self.assertEqual(cs.cruiseState.enabled, enabled)
+      self.assertEqual(cs.carNotReady, not_ready)
+      self.assertFalse(cs.accFaulted)
 
   def test_fault_inside_batch_preserves_warnings(self):
     self.setup_bus(2)
@@ -70,6 +97,70 @@ class TestFactoryAcc(unittest.TestCase):
     self.assertTrue(self.tick(0, *self.pair(7, 3)).accFaulted)
     for t in (20, 40, 1000, 2000):
       self.assertTrue(self.tick(t, *self.pair(2, 2)).accFaulted)
+
+  def test_gateway_status_7_latches_from_mixed_valid_corrupt_batch(self):
+    self.setup_bus(2)
+    good = self.msg('ACC_18', 2, {'ACC_Status_ACC': 7})
+    motor = self.msg('Motor_51', 0, {'TSK_Status': 3})
+    cs = self.tick(0, good, self._corrupt_first_byte(good), motor)
+    self.assertTrue(self.ci.CS.factory.gateway_latched)
+    self.assertTrue(cs.accFaulted)
+    self.assertFalse(self.tick(20, *self.pair(2, 2)).cruiseState.enabled)
+
+  def test_mixed_batch_does_not_clear_fault_without_a_new_healthy_frame(self):
+    self.setup_bus(2)
+    self.assertTrue(self.tick(0, *self.pair(6, 3)).accFaulted)
+    self.assertTrue(self.tick(20).accFaulted)
+    good = self.pair(2, 2)
+    cs = self.tick(40, good[0], self._corrupt_first_byte(good[0]), good[1])
+    self.assertFalse(self.ci.CS.factory.gateway_fault)
+    self.assertFalse(self.ci.CS.factory.complete)
+    self.assertFalse(cs.cruiseState.enabled)
+    self.assertTrue(self.tick(60, *self.pair()).cruiseState.enabled)
+
+  def test_tsk_fault_requires_recovery_window_and_clears_on_healthy_batch(self):
+    self.setup_bus(2)
+    cs = None
+    for frame in range(FactoryAcc.TSK_RECOVERY_FRAMES):
+      cs = self.tick_tsk(frame * 20, tsk=7)
+      self.assertFalse(cs.accFaulted, frame)
+    cs = self.tick_tsk(FactoryAcc.TSK_RECOVERY_FRAMES * 20, tsk=7)
+    self.assertTrue(cs.accFaulted)
+    self.assertFalse(self.tick_tsk(7000, tsk=2).accFaulted)
+
+  def test_tsk_transient_inhibit_masks_engine_brake_and_parking_faults(self):
+    for condition in ('engine_off', 'brake', 'parking'):
+      with self.subTest(condition=condition):
+        self.setup_bus(2)
+        for frame in range(350):
+          self.assertFalse(self.tick_condition(frame * 20, condition).accFaulted)
+        for frame in range(FactoryAcc.TSK_RECOVERY_FRAMES - 1):
+          self.assertFalse(self.tick_tsk(7000 + frame * 20, tsk=7).accFaulted)
+        self.assertTrue(self.tick_tsk(7000 + (FactoryAcc.TSK_RECOVERY_FRAMES - 1) * 20, tsk=7).accFaulted)
+
+  def test_sustained_awv_unavailable_has_hysteresis(self):
+    self.setup_bus(2)
+    for second in range(5):
+      cs = self.tick(second * 1000, *self.pair(), self.msg('AWV_03', 2, {'AWV_Unavailable': 1}))
+      self.assertFalse(cs.accFaulted)
+    cs = self.tick(5000, *self.pair(), self.msg('AWV_03', 2, {'AWV_Unavailable': 1}))
+    self.assertTrue(cs.accFaulted)
+    self.assertTrue(self.ci.CS.factory.sustained_awv_unavailable)
+    cs = self.tick(6000, *self.pair(), self.msg('AWV_03', 2, {'AWV_Unavailable': 0}))
+    self.assertFalse(cs.accFaulted)
+
+  def test_stale_acc18_inhibits_openpilot_longitudinal(self):
+    self.setup_bus(2, alpha_long=True)
+    self.assertTrue(self.tick(0, *self.pair()).cruiseState.enabled)
+    cs = self.tick(120)
+    self.assertFalse(self.ci.CS.factory.complete)
+    self.assertTrue(cs.accFaulted)
+    self.assertFalse(cs.cruiseState.enabled)
+    self.assertTrue(cs.carNotReady)
+    cs = self.tick(140, *self.pair())
+    self.assertTrue(cs.cruiseState.enabled)
+    cs = self.tick(160, *self.pair(radar=3, tsk=5))
+    self.assertTrue(cs.cruiseState.available and cs.cruiseState.enabled and cs.carNotReady)
 
   def test_rejection_and_age(self):
     for corruption in ('short', 'long', 'checksum'):

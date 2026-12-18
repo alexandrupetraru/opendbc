@@ -155,12 +155,19 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
   from opendbc.car.volkswagen.tiguan import apply_manual_profile, profile_supported
   harness = tiguan_rx_harness if tiguan_rx_harness in (1, 2) else 0
   manual_tiguan = tiguan_platform == 1
-  legacy_manual = candidate is None and harness != 0
-  if manual_tiguan or legacy_manual:
-    if candidate is None or (harness in (1, 2) and profile_supported(fingerprints, harness)):
-      candidate = "VOLKSWAGEN_TIGUAN_MK3"
-      source, exact_match = CarParams.FingerprintSource.fixed, False
-      carlog.warning("Using manually selected Tiguan profile. Vehicle identity unverified.")
+  legacy_manual = candidate is None and harness != 0 and not manual_tiguan
+  if manual_tiguan:
+    # Fail closed to the passive Tiguan profile even when the requested harness
+    # layout does not validate, rather than leaving another VW candidate active.
+    candidate = "VOLKSWAGEN_TIGUAN_MK3"
+    source, exact_match = CarParams.FingerprintSource.fixed, False
+    carlog.warning("Using manually selected Tiguan profile. Vehicle identity unverified.")
+  elif legacy_manual:
+    # A persisted harness value from the old passive receiver must never
+    # activate control on its own.
+    candidate = "VOLKSWAGEN_TIGUAN_MK3"
+    source, exact_match = CarParams.FingerprintSource.fixed, False
+    carlog.warning("Legacy Tiguan harness selection is passive until Tiguan Mk3 is selected explicitly.")
 
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
@@ -168,7 +175,8 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
 
   CarInterface = interfaces[candidate]
   CP: CarParams = CarInterface.get_params(candidate, fingerprints, car_fw, alpha_long_allowed, is_release, docs=False)
-  if candidate == "VOLKSWAGEN_TIGUAN_MK3" and harness in (1, 2) and profile_supported(fingerprints, harness):
+  layout_valid = harness in (1, 2) and profile_supported(fingerprints, harness)
+  if manual_tiguan and layout_valid:
     apply_manual_profile(CP, harness, alpha_long_allowed)
     carlog.warning("Tiguan manual profile: %s harness; active longitudinal=%s.",
                    "gateway" if harness == 2 else "camera", CP.openpilotLongitudinalControl)

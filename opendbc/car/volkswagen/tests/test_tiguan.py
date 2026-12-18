@@ -15,7 +15,8 @@ from opendbc.car.volkswagen.values import (
 MODEL = CAR.VOLKSWAGEN_TIGUAN_MK3
 PT_LAYOUT = {
   0x86: 8, 0x9F: 8, 0xFC: 64, 0xFD: 8, 0x102: 48, 0x10B: 48,
-  0x12B: 8, 0x13D: 32, 0x3DC: 8, 0x520: 8,
+  0x12B: 8, 0x139: 32, 0x13D: 32, 0x14C: 32, 0x366: 8, 0x3BE: 8,
+  0x3DB: 8, 0x3DC: 8, 0x520: 8, 0x583: 8,
 }
 EXT_LAYOUT = {0x14D: 32, 0x300: 48, 0xDB: 48}
 
@@ -77,6 +78,9 @@ class TestTiguan(unittest.TestCase):
 
     gateway[0][0xFC] = 8
     self.assertFalse(profile_supported(gateway, 2))
+    _, gateway = layouts()
+    gateway[0].pop(0x139)
+    self.assertFalse(profile_supported(gateway, 2))
 
   def test_manual_gateway_profile(self):
     _, gateway = layouts()
@@ -111,11 +115,29 @@ class TestTiguan(unittest.TestCase):
   def test_invalid_manual_layout_stays_passive(self):
     _, gateway = layouts()
     gateway[0][0xFC] = 8
-    result = (None, gateway, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)
+    # A different VW candidate detected during fingerprinting must not remain
+    # active when the owner explicitly selected a Tiguan layout that fails.
+    result = (str(CAR.VOLKSWAGEN_ID4_MK2), gateway, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)
     with patch("opendbc.car.car_helpers.fingerprint", return_value=result):
       ci = get_car(None, None, None, True, False, tiguan_rx_harness=2, tiguan_platform=1)
+      self.assertEqual(ci.CP.carFingerprint, str(MODEL))
       self.assertTrue(ci.CP.passive and ci.CP.dashcamOnly)
       self.assertEqual(ci.CP.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+
+  def test_legacy_harness_value_alone_stays_passive(self):
+    _, gateway = layouts()
+    result = (None, gateway, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)
+    with patch("opendbc.car.car_helpers.fingerprint", return_value=result):
+      ci = get_car(None, None, None, True, False, tiguan_rx_harness=2, tiguan_platform=0)
+      self.assertEqual(ci.CP.carFingerprint, str(MODEL))
+      self.assertTrue(ci.CP.passive and ci.CP.dashcamOnly)
+      self.assertEqual(ci.CP.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+      self.assertEqual(type(ci.CC).__name__, "PassiveController")
+
+    other = (str(CAR.VOLKSWAGEN_ID4_MK2), gateway, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)
+    with patch("opendbc.car.car_helpers.fingerprint", return_value=other):
+      ci = get_car(None, None, None, True, False, tiguan_rx_harness=2, tiguan_platform=0)
+      self.assertEqual(ci.CP.carFingerprint, str(CAR.VOLKSWAGEN_ID4_MK2))
 
   def test_radar_interface_is_empty_at_20hz(self):
     _, gateway = layouts()

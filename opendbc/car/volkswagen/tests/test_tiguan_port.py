@@ -16,7 +16,9 @@ LONG = structs.CarControl.Actuators.LongControlState
 
 def gateway_cp(alpha_long=True):
   fp = gen_empty_fingerprint()
-  fp[0].update({0x86: 8, 0x9F: 8, 0xFC: 64, 0xFD: 8, 0x102: 48, 0x10B: 48, 0x12B: 8, 0x13D: 32, 0x3DC: 8, 0x520: 8})
+  fp[0].update({0x86: 8, 0x9F: 8, 0xFC: 64, 0xFD: 8, 0x102: 48, 0x10B: 48, 0x12B: 8,
+                0x139: 32, 0x13D: 32, 0x14C: 32, 0x366: 8, 0x3BE: 8, 0x3DB: 8, 0x3DC: 8,
+                0x520: 8, 0x583: 8})
   fp[2].update({0x14D: 32, 0x300: 48, 0xDB: 48})
   cp = CarInterface.get_params(MODEL, fp, [], alpha_long, False, False)
   apply_manual_profile(cp, 2, alpha_long)
@@ -71,6 +73,7 @@ def decode(platform, data, message="ACC_18"):
 def active_frames(packer, awv_aeb=0, awv_fcw=0):
   pt = [
     packer.make_can_msg("Motor_51", 0, {"TSK_Status": 3, "Accel_Pedal_Pressure": 0, "COUNTER": 0}),
+    packer.make_can_msg("Motor_54", 0, {"Engine_On": 1, "COUNTER": 0}),
     packer.make_can_msg("ESC_51", 0, {"VL_Radgeschw": 36., "VR_Radgeschw": 36., "HL_Radgeschw": 36., "HR_Radgeschw": 36., "COUNTER": 0}),
     packer.make_can_msg("ESC_50", 0, {"Motion_State": 1, "EPB_Status": 0, "COUNTER": 0}),
     packer.make_can_msg("ESP_21", 0, {"COUNTER": 0}),

@@ -169,7 +169,6 @@ static safety_config volkswagen_meb_init(uint16_t param) {
         VOLKSWAGEN_MEB_COMMON_RX_CHECKS
         {.msg = {{MSG_Motor_51, 0, 48, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
         {.msg = {{MSG_ESC_51, 0, 64, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-        VOLKSWAGEN_MEB_RADAR_RX_CHECKS
       };
 
       ret = BUILD_SAFETY_CFG(volkswagen_mqbevo_gen2_stock_rx_checks, VOLKSWAGEN_MQBEVO_STOCK_TX_MSGS);
@@ -178,7 +177,6 @@ static safety_config volkswagen_meb_init(uint16_t param) {
         VOLKSWAGEN_MEB_COMMON_RX_CHECKS
         {.msg = {{MSG_Motor_51, 0, 32, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
         {.msg = {{MSG_ESC_51, 0, 48, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-        VOLKSWAGEN_MEB_RADAR_RX_CHECKS
       };
 
       ret = BUILD_SAFETY_CFG(volkswagen_mqbevo_stock_rx_checks, VOLKSWAGEN_MQBEVO_STOCK_TX_MSGS);
@@ -243,11 +241,9 @@ static void volkswagen_meb_rx_hook(const CANPacket_t *msg) {
   }
 
   if (msg_matches(msg, MSG_AWV_03, 2U)) {
-    // AWV_03 is only an RX check in the MQBEVO configurations. Track it for
-    // any future openpilot-longitudinal variant too.
-    if (safety_setup.volkswagen_longitudinal) {
-      safety.volkswagen_stock_aeb = GET_BIT(msg, 65U);
-    }
+    // AWV_03 is an RX check only in the openpilot-longitudinal configuration,
+    // so this hook runs exactly when stock AEB must gate ACC_18.
+    safety.volkswagen_stock_aeb = GET_BIT(msg, 65U);
   }
 }
 
@@ -304,6 +300,19 @@ static bool volkswagen_meb_tx_hook(const CANPacket_t *msg) {
                              (acc_status == VOLKSWAGEN_MEB_ACC_OVERRIDE);
     if (acc_status_active && !safety.controls_allowed) {
       tx = false;
+    }
+
+    // Factory Front Assist owns longitudinal control while its AEB request is
+    // active. Even with controls allowed, only a complete neutral frame may
+    // pass so openpilot cannot leave a hold, launch, or ACC request behind.
+    if (safety.volkswagen_stock_aeb) {
+      const bool neutral_hold = (hold_type == VOLKSWAGEN_MEB_HMS_KEINE_ANFORDERUNG) ||
+                                (hold_type == VOLKSWAGEN_MEB_HMS_LOESEN_UEBER_RAMPE);
+      const bool neutral = (desired_accel == VOLKSWAGEN_MEB_LONG_LIMITS.inactive_accel) &&
+                           neutral_hold && !acc_anfahren && !acc_anhalten && !acc_status_active;
+      if (!neutral) {
+        tx = false;
+      }
     }
   }
 

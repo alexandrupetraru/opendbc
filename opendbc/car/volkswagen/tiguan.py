@@ -24,9 +24,15 @@ PROFILE_SIGNATURES = {
   0x102: 48,
   0x10B: 48,
   0x12B: 8,
+  0x139: 32,
   0x13D: 32,
+  0x14C: 32,
+  0x366: 8,
+  0x3BE: 8,
+  0x3DB: 8,
   0x3DC: 8,
   0x520: 8,
+  0x583: 8,
 }
 EXT_SIGNATURES = {
   0x14D: 32,  # ACC_18
@@ -174,7 +180,8 @@ class TiguanState(CarStateBase):
   @staticmethod
   def get_can_parsers(CP):
     dbc = DBC[CP.carFingerprint][Bus.pt]
-    pt = [("Blinkmodi_02", 1), ("Motor_51", 50), ("ESC_50", 50), ("ESC_51", 50), ("ESP_21", 50), ("VMM_02", 50)]
+    pt = [("Blinkmodi_02", 1), ("Motor_51", 50), ("Motor_54", 10), ("ESC_50", 50), ("ESC_51", 50),
+          ("ESP_21", 50), ("VMM_02", 50)]
     ext = [
       ("ACC_18", 50),
       ("ACC_19", 16),
@@ -256,13 +263,23 @@ class TiguanState(CarStateBase):
 
     self.esp_standstill = pt.fresh("ESC_50") and v["ESC_50"]["Motion_State"] == 3
     self.esp_hold_confirmation = pt.fresh("VMM_02") and bool(v["VMM_02"]["ESP_Hold"])
-    self.factory.update(pt, ext, cs, gateway=gateway)
-    self.gateway_acc_fault = self.factory.gateway_fault if gateway else False
+    drive_mode = cs.gearShifter == structs.CarState.GearShifter.drive
+    self.factory.update(pt, ext, cs, gateway=gateway, drive_mode=drive_mode)
+    # openpilot longitudinal must not reconstruct an active ACC request from
+    # TSK alone. Require a clean, fresh factory ACC_18 frame as well.
+    missing_gateway_status = gateway and not self.CP.pcmCruise and not self.factory.complete
+    self.gateway_acc_fault = gateway and (self.factory.gateway_fault or missing_gateway_status)
+    if missing_gateway_status:
+      cs.accFaulted = True
+      cs.cruiseState.available = False
+      cs.cruiseState.enabled = False
 
     if not self.CP.pcmCruise:
-      cs.cruiseState.available = not self.factory.fault and self.factory.tsk in (2, 3, 4, 5)
-      cs.cruiseState.enabled = cs.cruiseState.available and self.factory.tsk in (3, 4, 5)
-    cs.carNotReady = self.factory.tsk == 5
+      cs.cruiseState.available = (not self.factory.fault and self.factory.complete and
+                                  self.factory.radar in (2, 3, 4) and self.factory.tsk in (2, 3, 4, 5))
+      cs.cruiseState.enabled = (cs.cruiseState.available and self.factory.radar in (3, 4) and
+                                self.factory.tsk in (3, 4, 5))
+    cs.carNotReady = self.factory.tsk == 5 or missing_gateway_status
     if not self.CP.pcmCruise:
       cs.cruiseState.standstill = False
 

@@ -389,6 +389,10 @@ class TestVolkswagenMqbevoStockSafety(TestVolkswagenMebSafetyBase):
     self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_AWV_03))
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_HCA_03))
 
+  def test_awv_is_not_a_stock_lateral_rx_check(self):
+    checked_addrs = {m.addr for _, m, _ in self._rx_check_builders()}
+    self.assertNotIn(MSG_AWV_03, checked_addrs)
+
 
 class TestVolkswagenMqbevoLongSafety(TestVolkswagenMebSafety):
   DBC = "vw_mqbevo_2024_generated"
@@ -415,6 +419,33 @@ class TestVolkswagenMqbevoLongSafety(TestVolkswagenMebSafety):
     self.assertFalse(self._tx(self._accel_msg(MAX_ACCEL)))
     self.assertFalse(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
     self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=2)))
+    self.assertTrue(self._tx(self._accel_msg(MAX_ACCEL)))
+
+  def test_stock_aeb_requires_complete_neutral_frame(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=0)))
+    self.assertTrue(self._rx(self._aeb_msg(True, counter=1)))
+
+    for accel in (self.ACCEL_OVERRIDE, MAX_ACCEL, self.INACTIVE_ACCEL):
+      for hold_type in range(8):
+        for acc_anfahren in (0, 1):
+          for acc_anhalten in (0, 1):
+            for acc_status in range(8):
+              self.safety.set_controls_allowed(True)
+              neutral = (accel == self.INACTIVE_ACCEL and
+                         hold_type in (HMS_KEINE_ANFORDERUNG, HMS_LOESEN_UEBER_RAMPE) and
+                         not acc_anfahren and not acc_anhalten and
+                         acc_status not in (ACC_AKTIV_REGELT, ACC_OVERRIDE))
+              msg = self._accel_msg(accel, hold_type=hold_type, acc_status=acc_status,
+                                    acc_anfahren=acc_anfahren, acc_anhalten=acc_anhalten)
+              self.assertEqual(neutral, self._tx(msg),
+                               (accel, hold_type, acc_anfahren, acc_anhalten, acc_status))
+
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=2)))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._accel_msg(MAX_ACCEL, hold_type=HMS_ANFAHREN, acc_status=ACC_AKTIV_REGELT,
+                                             acc_anfahren=1, acc_anhalten=1)))
 
   def test_aeb_rejects_bad_crc_and_counter(self):
     good = self._aeb_msg(False, counter=0)
@@ -429,6 +460,7 @@ class TestVolkswagenMqbevoLongSafety(TestVolkswagenMebSafety):
 
   def test_awv_low_rate_check_scales_timeout(self):
     builders = self._rx_check_builders()
+    self.assertIn(MSG_AWV_03, {m.addr for _, m, _ in builders})
     for _, _, build in builders:
       self.assertTrue(self._rx(build({})))
     self.safety.set_timer(1_000_000)

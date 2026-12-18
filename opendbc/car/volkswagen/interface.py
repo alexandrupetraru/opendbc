@@ -210,17 +210,19 @@ class CarInterface(CarInterfaceBase):
     powertrain messages the automatic check looks for, so the owner says it (sunnypilot's VolkswagenGatewayHarness).
     The radar then stays on: openpilot longitudinal blocks its ACC messages at the relay instead of switching it off over
     UDS, and its AEB passes through. True when the car's parameters were changed."""
-    if not (CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO)) or CP.networkLocation == NetworkLocation.gateway:
+    if not (CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO)):
       return False
+    changed = CP.networkLocation != NetworkLocation.gateway
     CP.networkLocation = NetworkLocation.gateway
     CP.flags &= ~VolkswagenFlags.DISABLE_RADAR.value
     for cfg in CP.safetyConfigs:
       if cfg.safetyModel in (structs.CarParams.SafetyModel.volkswagenMeb, structs.CarParams.SafetyModel.volkswagenMqbEvo):
         cfg.safetyParam &= ~VolkswagenSafetyFlags.DISABLE_RADAR.value
+        cfg.safetyParam |= VolkswagenSafetyFlags.GATEWAY_HARNESS.value
     # these cars send no radar tracks (Strukturen_01) on CAN; MQB Evo Gen 2 has no radar parser at all: vision leads
     CP.radarUnavailable = True
     CP.alphaLongitudinalAvailable = True
-    return True
+    return changed
 
   @staticmethod
   def pre_init(CP, CP_SP, CP_IC, can_recv, can_send):

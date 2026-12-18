@@ -263,6 +263,7 @@ class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   ALT_CRC_VARIANT_1 = 2
   DISABLE_RADAR = 8
+  GATEWAY_HARNESS = 16
 
 
 class VolkswagenFlags(IntFlag):

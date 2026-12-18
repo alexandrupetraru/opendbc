@@ -25,8 +25,20 @@ class TestFactoryAcc(unittest.TestCase):
   def test_status_sources_and_recovery(self):
     for bus in (0, 2):
       self.setup_bus(bus)
-      for i, (radar, tsk) in enumerate(((7, 3), (3, 7), (6, 2), (2, 6))):
-        t = i * 200
+      self.assertTrue(self.tick(0, *self.pair(7, 3)).accFaulted)
+      self.assertTrue(self.tick(100).accFaulted)
+      if bus == 2:
+        # The gateway radar status 7 is an irreversible fault and stays latched.
+        self.assertTrue(self.tick(120, *self.pair(2, 2)).accFaulted)
+      else:
+        self.assertFalse(self.tick(120, *self.pair(2, 2)).accFaulted)
+
+      self.setup_bus(bus)
+      self.assertTrue(self.tick(0, *self.pair(6, 3)).accFaulted)
+      self.assertFalse(self.tick(20, *self.pair(2, 2)).accFaulted)
+
+      for i, (radar, tsk) in enumerate(((3, 7), (6, 2), (2, 6))):
+        t = 200 + i * 200
         other = self.msg('ACC_18', 2 - bus, {'ACC_Status_ACC': 3})
         cs = self.tick(t, *self.pair(radar, tsk), other, (333, other[1], 128))
         self.assertTrue(cs.accFaulted and self.ci.CS.factory.disagree)
@@ -46,12 +58,18 @@ class TestFactoryAcc(unittest.TestCase):
   def test_fault_inside_batch_preserves_warnings(self):
     self.setup_bus(2)
     warning = self.msg('AWV_03', 2, {'AEB_Active': 1, 'FCW_Active': 1, 'AWV_Unavailable': 1})
-    cs = self.tick(0, *self.pair(7), *self.pair(), warning)
+    cs = self.tick(0, *self.pair(6), *self.pair(), warning)
     self.assertTrue(cs.accFaulted and cs.stockAeb and cs.stockFcw)
     self.assertTrue(self.ci.CS.factory.awv_unavailable)
     self.assertFalse(self.tick(20, *self.pair()).accFaulted)
     self.tick(1500)
     self.assertIsNone(self.ci.CS.factory.awv_unavailable)
+
+  def test_gateway_status_7_latches_for_instance_lifetime(self):
+    self.setup_bus(2)
+    self.assertTrue(self.tick(0, *self.pair(7, 3)).accFaulted)
+    for t in (20, 40, 1000, 2000):
+      self.assertTrue(self.tick(t, *self.pair(2, 2)).accFaulted)
 
   def test_rejection_and_age(self):
     for corruption in ('short', 'long', 'checksum'):
@@ -87,7 +105,7 @@ class TestFactoryAcc(unittest.TestCase):
     for t in range(0, 601, 60):
       self.tick(t, *self.pair(), display(), self.msg('LDW_02', 2, {}), self.msg('AWV_03', 2, {}))
     self.assertIsNotNone(self.ci.CS.observation)
-    self.assertEqual(self.tick(620, *self.pair(7), display()).cruiseState.speed, 0.)
+    self.assertEqual(self.tick(620, *self.pair(6), display()).cruiseState.speed, 0.)
     self.assertIsNone(self.ci.CS.observation)
     self.assertEqual(self.tick(630, *self.pair()).cruiseState.speed, 0.)
     self.assertGreater(self.tick(640, *self.pair(), display()).cruiseState.speed, 0.)

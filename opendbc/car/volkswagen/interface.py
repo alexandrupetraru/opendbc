@@ -14,7 +14,9 @@ class CarInterface(CarInterfaceBase):
     if CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3:
       from opendbc.car.volkswagen.tiguan import PassiveController, TiguanState
       self.CarState = TiguanState
-      self.CarController = PassiveController
+      active = (not CP.passive and not CP.dashcamOnly and
+                any(cfg.safetyModel == structs.CarParams.SafetyModel.volkswagenMqbEvo for cfg in CP.safetyConfigs))
+      self.CarController = CarController if active else PassiveController
     super().__init__(CP)
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.eco, structs.CarState.GearShifter.sport,

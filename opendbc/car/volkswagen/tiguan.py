@@ -1,16 +1,53 @@
-"""MQB Evo Gen 2 receive path. Based on alexandrupetraru/opendbc 9c709c1c (MIT).
-Identification does not grant actuation. The factory controller remains in charge.
+"""MQB Evo Gen 2 Tiguan Mk3 receive and control profile.
+
+The profile is selected explicitly or through the passive automatic fallback.
+CAN layout checks establish only that the selected harness is compatible; they
+are not vehicle identity. Factory radar and Front Assist remain responsible for
+collision avoidance.
 """
 from opendbc.can import CANDefine
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase, CarStateBase
-from opendbc.car.volkswagen.tiguan_acc import FactoryAcc, TiguanParser
-from opendbc.car.volkswagen.values import DBC, NetworkLocation, TransmissionType, VolkswagenFlags
 from opendbc.car.volkswagen.lead_observer import AccLeadTracker, ACC_LEAD_STALE_S
+from opendbc.car.volkswagen.tiguan_acc import FactoryAcc, TiguanParser
+from opendbc.car.volkswagen.values import (
+  CAR, CarControllerParams, DBC, NetworkLocation, TransmissionType,
+  VolkswagenFlags, VolkswagenSafetyFlags,
+)
+
+PROFILE_SIGNATURES = {
+  0x86: 8,
+  0x9F: 8,
+  0xFC: 64,
+  0xFD: 8,
+  0x102: 48,
+  0x10B: 48,
+  0x12B: 8,
+  0x13D: 32,
+  0x3DC: 8,
+  0x520: 8,
+}
+EXT_SIGNATURES = {
+  0x14D: 32,  # ACC_18
+  0x300: 48,  # ACC_19
+  0x0DB: 48,  # AWV_03
+}
+
+
+def profile_supported(fingerprint, harness):
+  """Return whether the manual Tiguan layout is compatible with a harness."""
+  if harness not in (1, 2):
+    return False
+  pt = fingerprint.get(0, {})
+  if any(pt.get(addr) != size for addr, size in PROFILE_SIGNATURES.items()):
+    return False
+  ext = fingerprint.get(2 if harness == 2 else 0, {})
+  return all(ext.get(addr) == size for addr, size in EXT_SIGNATURES.items())
 
 
 def configure(cp, fingerprint):
+  """Set the conservative Tiguan profile before an explicit harness is applied."""
   cp.dashcamOnly = True
   cp.passive = True
   cp.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
@@ -20,19 +57,66 @@ def configure(cp, fingerprint):
   cp.radarUnavailable = True  # ACC_19 is a single cluster range, never a native track list
   cp.transmissionType = TransmissionType.direct
   cp.steerControlType = structs.CarParams.SteerControlType.curvature
+  cp.steerAtStandstill = True
+  cp.steerLimitTimer = 0.4
   cp.steerActuatorDelay = cp.longitudinalActuatorDelay = 0.3
-  # Observed gateway captures put both ACC_19 and AWV_03 exclusively on bus 2.
-  gateway = all(fingerprint[2].get(address) == 48 and address not in fingerprint[0] for address in (0x300, 0xdb))
+  cp.radarDelay = 0.15
+  cp.stopAccel = -0.55
+
+  fp0, fp2 = fingerprint.get(0, {}), fingerprint.get(2, {})
+  # Keep the passive auto-detection compatible with older fingerprints; the
+  # explicit gateway profile additionally requires ACC_18 in EXT_SIGNATURES.
+  gateway = all(fp2.get(addr) == 48 and addr not in fp0 for addr in (0x300, 0x0DB))
   cp.networkLocation = NetworkLocation.gateway if gateway else NetworkLocation.fwdCamera
-  # Feedforward-only curvature for offline replay. Base PID defaults are empty.
+
+  # ID.4 Gen 2 lateral baseline with feedforward curvature control.
   cp.lateralTuning.init("pid")
-  cp.lateralTuning.pid.kpBP = cp.lateralTuning.pid.kiBP = [0.]
-  cp.lateralTuning.pid.kpV = cp.lateralTuning.pid.kiV = [0.]
+  cp.lateralTuning.pid.kpBP = [10., 40.]
+  cp.lateralTuning.pid.kpV = [0., 1.45]
+  cp.lateralTuning.pid.kiBP = [10., 40.]
+  cp.lateralTuning.pid.kiV = [0., 0.12]
   cp.lateralTuning.pid.kf = 1.
-  for addr, flag in ((0x24c, VolkswagenFlags.HAS_BSM), (0x3dc, VolkswagenFlags.ALT_GEAR), (0x30b, VolkswagenFlags.KOMBI_PRESENT)):
-    if addr in fingerprint[0]:
+
+  for addr, flag in ((0x24C, VolkswagenFlags.HAS_BSM), (0x3DC, VolkswagenFlags.ALT_GEAR), (0x30B, VolkswagenFlags.KOMBI_PRESENT)):
+    if addr in fp0:
       cp.flags |= int(flag)
   return cp
+
+
+def apply_manual_profile(cp, harness, alpha_long):
+  """Apply an explicit camera or gateway harness before constructing the interface."""
+  if cp.carFingerprint != CAR.VOLKSWAGEN_TIGUAN_MK3:
+    return False
+
+  if harness == 2:
+    cp.networkLocation = NetworkLocation.gateway
+    cp.dashcamOnly = False
+    cp.passive = False
+    cp.radarUnavailable = True
+    cp.alphaLongitudinalAvailable = True
+    cp.openpilotLongitudinalControl = bool(alpha_long)
+    cp.pcmCruise = not cp.openpilotLongitudinalControl
+    cp.autoResumeSng = bool(alpha_long)
+    safety_param = int(VolkswagenSafetyFlags.MEB_ALT_CRC)
+    safety_param |= int(VolkswagenSafetyFlags.GATEWAY_HARNESS)
+    if cp.openpilotLongitudinalControl:
+      safety_param |= int(VolkswagenSafetyFlags.LONG_CONTROL)
+    cp.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.volkswagenMqbEvo, safety_param)]
+    return True
+
+  if harness == 1:
+    cp.networkLocation = NetworkLocation.fwdCamera
+    cp.dashcamOnly = True
+    cp.passive = True
+    cp.radarUnavailable = True
+    cp.alphaLongitudinalAvailable = False
+    cp.openpilotLongitudinalControl = False
+    cp.pcmCruise = True
+    cp.autoResumeSng = False
+    cp.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
+    return True
+
+  return False
 
 
 class PassiveController(CarControllerBase):
@@ -43,8 +127,9 @@ class PassiveController(CarControllerBase):
 class TiguanState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
-    self.gear = 'Gateway_73' if CP.flags & VolkswagenFlags.ALT_GEAR else 'Getriebe_11'
-    self.gears = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv[self.gear]['GE_Fahrstufe']
+    self.CCP = CarControllerParams(CP)
+    self.gear = "Gateway_73" if CP.flags & VolkswagenFlags.ALT_GEAR else "Getriebe_11"
+    self.gears = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv[self.gear]["GE_Fahrstufe"]
     self.factory = FactoryAcc()
     self.tracker = AccLeadTracker()
     self.last_ns = 0
@@ -52,91 +137,165 @@ class TiguanState(CarStateBase):
     self.observation = None
     self.curvature_meas = 0.
     self.lane_assist = (False, False)
-    self.buttons = {}
+    self.frame = 0
+
+    self.acc_type = 0
+    self.travel_assist_available = False
+    self.esp_standstill = False
+    self.esp_hold_confirmation = False
+    self.gateway_acc_fault = False
+    self.stock_aeb = False
+    self.stock_fcw = False
+    self.ldw_stock_values = {}
+    self.eps_stock_values = {}
+    self.gra_stock_values = {}
+    self.klr_stock_values = {}
+    self.button_states = {button.event_type: False for button in self.CCP.BUTTONS}
+
+  def create_button_events(self, pt_cp, buttons):
+    button_events = []
+    for button in buttons:
+      state = pt_cp.vl[button.can_addr][button.can_msg] in button.values
+      if self.button_states[button.event_type] != state:
+        event = structs.CarState.ButtonEvent()
+        event.type = button.event_type
+        event.pressed = state
+        button_events.append(event)
+      self.button_states[button.event_type] = state
+    return button_events
+
+  def update_low_speed_alert(self, v_ego):
+    if (self.CP.minSteerSpeed - 1e-3) > CarControllerParams.DEFAULT_MIN_STEER_SPEED and v_ego < (self.CP.minSteerSpeed + 1.):
+      self.low_speed_alert = True
+    elif v_ego > (self.CP.minSteerSpeed + 2.):
+      self.low_speed_alert = False
+    return self.low_speed_alert
 
   @staticmethod
   def get_can_parsers(CP):
     dbc = DBC[CP.carFingerprint][Bus.pt]
-    pt = [('Blinkmodi_02', 1), ('Motor_51', 50), ('ESC_50', 50), ('ESC_51', 50), ('ESP_21', 50), ('VMM_02', 50)]
-    ext = [('ACC_18', 50), ('ACC_19', 16), ('AWV_03', 1)]
+    pt = [("Blinkmodi_02", 1), ("Motor_51", 50), ("ESC_50", 50), ("ESC_51", 50), ("ESP_21", 50), ("VMM_02", 50)]
+    ext = [
+      ("ACC_18", 50),
+      ("ACC_19", 16),
+      ("AWV_03", 1),
+      # Optional factory displays. Ignore liveness so absence cannot invalidate
+      # the control bus, while still parsing and forwarding their values.
+      ("LDW_02", float("nan")),
+      ("TA_01", float("nan")),
+    ]
     gateway = CP.networkLocation == NetworkLocation.gateway
-    return {Bus.pt: TiguanParser(dbc, pt if gateway else pt + ext, 0), Bus.cam: TiguanParser(dbc, ext if gateway else [], 2)}
+    return {
+      Bus.pt: TiguanParser(dbc, pt if gateway else pt + ext, 0),
+      Bus.cam: TiguanParser(dbc, ext if gateway else [], 2),
+    }
 
   def update(self, can_parsers):
     pt, cam = can_parsers[Bus.pt], can_parsers[Bus.cam]
-    ext = cam if self.CP.networkLocation == NetworkLocation.gateway else pt
+    gateway = self.CP.networkLocation == NetworkLocation.gateway
+    ext = cam if gateway else pt
     v = pt.vl
     cs = structs.CarState()
-    self.parse_wheel_speeds(cs, *(v['ESC_51'][k + '_Radgeschw'] for k in ('VL', 'VR', 'HL', 'HR')))
+
+    self.parse_wheel_speeds(cs, *(v["ESC_51"][k + "_Radgeschw"] for k in ("VL", "VR", "HL", "HR")))
     cs.standstill = cs.vEgoRaw == 0
     if self.CP.flags & VolkswagenFlags.KOMBI_PRESENT:
-      cs.vEgoCluster = v['Kombi_01']['KBI_angez_Geschw'] * CV.KPH_TO_MS
+      cs.vEgoCluster = v["Kombi_01"]["KBI_angez_Geschw"] * CV.KPH_TO_MS
 
     def signed(msg, field, sign):
       return v[msg][field] * (-1 if v[msg][sign] else 1)
 
-    cs.steeringAngleDeg = signed('LWI_01', 'LWI_Lenkradwinkel', 'LWI_VZ_Lenkradwinkel')
-    cs.steeringRateDeg = signed('LWI_01', 'LWI_Lenkradw_Geschw', 'LWI_VZ_Lenkradw_Geschw')
-    cs.steeringTorque = signed('LH_EPS_03', 'EPS_Lenkmoment', 'EPS_VZ_Lenkmoment')
-    cs.steeringPressed = abs(cs.steeringTorque) > 60
-    cs.yawRate = -signed('ESC_50', 'Yaw_Rate', 'Yaw_Rate_Sign') * CV.DEG_TO_RAD
-    self.curvature_meas = -signed('QFK_01', 'Curvature', 'Curvature_VZ')
-    status = v['QFK_01']['LatCon_HCA_Status']
-    cs.steerFaultPermanent = status in (3, 6)
-    cs.steerFaultTemporary = status not in (2, 4) and not cs.steerFaultPermanent
-    cs.gearShifter = self.parse_gear_shifter(self.gears.get(v[self.gear]['GE_Fahrstufe']))
-    cs.gasPressed = v['Motor_51']['Accel_Pedal_Pressure'] > 0
-    cs.brakePressed = bool(v['Motor_14']['MO_Fahrer_bremst'])
-    cs.parkingBrake = v['ESC_50']['EPB_Status'] in (1, 4)
-    cs.seatbeltUnlatched = v['Airbag_02']['AB_Gurtschloss_FA'] != 3
-    doors = v['ZV_02'] if v['Gateway_72']['ZV_02_alt'] else v['Gateway_72']
-    cs.doorOpen = any(doors['ZV_' + k + '_offen'] for k in ('FT', 'BT', 'HFS', 'HBFS', 'HD'))
-    cs.leftBlinker = bool(v['Blinkmodi_02']['BM_links'])
-    cs.rightBlinker = bool(v['Blinkmodi_02']['BM_rechts'])
+    cs.steeringAngleDeg = signed("LWI_01", "LWI_Lenkradwinkel", "LWI_VZ_Lenkradwinkel")
+    cs.steeringRateDeg = signed("LWI_01", "LWI_Lenkradw_Geschw", "LWI_VZ_Lenkradw_Geschw")
+    cs.steeringTorque = signed("LH_EPS_03", "EPS_Lenkmoment", "EPS_VZ_Lenkmoment")
+    cs.steeringPressed = abs(cs.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE
+    cs.yawRate = -signed("ESC_50", "Yaw_Rate", "Yaw_Rate_Sign") * CV.DEG_TO_RAD
+    self.curvature_meas = -signed("QFK_01", "Curvature", "Curvature_VZ")
+
+    hca_status = v["QFK_01"]["LatCon_HCA_Status"]
+    # Tiguan Mk3 EPS faults are recoverable: hold over as temporary until the
+    # rack reports READY/ACTIVE again, as validated on the Sunnypilot branch.
+    cs.steerFaultTemporary = hca_status not in (2, 4)
+    cs.steerFaultPermanent = False
+
+    gear_raw = v[self.gear]["GE_Fahrstufe"]
+    cs.gearShifter = self.parse_gear_shifter(self.gears.get(gear_raw))
+    if cs.gearShifter == structs.CarState.GearShifter.unknown and pt.ts_nanos.get(self.gear, {}).get("GE_Fahrstufe", 1) == 0:
+      cs.gearShifter = structs.CarState.GearShifter.park
+
+    cs.gasPressed = v["Motor_51"]["Accel_Pedal_Pressure"] > 0
+    cs.brakePressed = bool(v["Motor_14"]["MO_Fahrer_bremst"])
+    cs.parkingBrake = v["ESC_50"]["EPB_Status"] in (1, 4)
+    cs.seatbeltUnlatched = v["Airbag_02"]["AB_Gurtschloss_FA"] != 3
+    doors = v["ZV_02"] if v["Gateway_72"]["ZV_02_alt"] else v["Gateway_72"]
+    cs.doorOpen = any(doors["ZV_" + k + "_offen"] for k in ("FT", "BT", "HFS", "HBFS", "HD"))
+    cs.leftBlinker = bool(v["Blinkmodi_02"]["BM_links"])
+    cs.rightBlinker = bool(v["Blinkmodi_02"]["BM_rechts"])
+    cs.espActive = bool(v["ESP_21"]["ESP_Eingriff"])
+    cs.espDisabled = bool(v["ESP_21"]["ESP_Tastung_passiv"])
     if self.CP.flags & VolkswagenFlags.HAS_BSM:
-      bsm = v['MEB_Side_Assist_01']
-      cs.leftBlindspot = any(bsm['Blind_Spot_' + k + '_Driver'] for k in ('Info', 'Warn'))
-      cs.rightBlindspot = any(bsm['Blind_Spot_' + k + '_Passenger'] for k in ('Info', 'Warn'))
-    lamps = cam.vl['LDW_02']
-    self.lane_assist = bool(lamps['LDW_Status_LED_gruen']), bool(lamps['LDW_Status_LED_gelb'])
-    cs.stockAeb = bool(ext.vl['AWV_03']['AEB_Active'])
-    cs.stockFcw = bool(ext.vl['AWV_03']['FCW_Active'])
-    self.factory.update(pt, ext, cs)
-    ns = ext.ts_nanos['ACC_19']['Lead_Distance']
-    if not cs.cruiseState.available or not ext.can_valid or not ext.fresh('ACC_19', int(ACC_LEAD_STALE_S * 1000)):
+      bsm = v["MEB_Side_Assist_01"]
+      cs.leftBlindspot = any(bsm["Blind_Spot_" + k + "_Driver"] for k in ("Info", "Warn"))
+      cs.rightBlindspot = any(bsm["Blind_Spot_" + k + "_Passenger"] for k in ("Info", "Warn"))
+
+    lamps = ext.vl["LDW_02"]
+    ldw_fresh = ext.fresh("LDW_02", 1500)
+    self.lane_assist = (bool(lamps["LDW_Status_LED_gruen"]), bool(lamps["LDW_Status_LED_gelb"])) if ldw_fresh else (False, False)
+    self.ldw_stock_values = lamps if ldw_fresh else {}
+    self.eps_stock_values = v["LH_EPS_03"]
+    self.gra_stock_values = v["GRA_ACC_01"]
+    self.klr_stock_values = {}
+    self.acc_type = ext.vl["ACC_18"]["ACC_Typ"]
+    self.travel_assist_available = bool(ext.vl["TA_01"]["Travel_Assist_Available"]) if ext.fresh("TA_01", 1500) else False
+
+    if ext.fresh("AWV_03", 1500):
+      self.stock_aeb = bool(ext.vl["AWV_03"]["AEB_Active"])
+      self.stock_fcw = bool(ext.vl["AWV_03"]["FCW_Active"])
+    cs.stockAeb = self.stock_aeb
+    cs.stockFcw = self.stock_fcw
+
+    self.esp_standstill = pt.fresh("ESC_50") and v["ESC_50"]["Motion_State"] == 3
+    self.esp_hold_confirmation = pt.fresh("VMM_02") and bool(v["VMM_02"]["ESP_Hold"])
+    self.factory.update(pt, ext, cs, gateway=gateway)
+    self.gateway_acc_fault = self.factory.gateway_fault if gateway else False
+
+    if not self.CP.pcmCruise:
+      cs.cruiseState.available = not self.factory.fault and self.factory.tsk in (2, 3, 4, 5)
+      cs.cruiseState.enabled = cs.cruiseState.available and self.factory.tsk in (3, 4, 5)
+    cs.carNotReady = self.factory.tsk == 5
+    if not self.CP.pcmCruise:
+      cs.cruiseState.standstill = False
+
+    ns = ext.ts_nanos["ACC_19"]["Lead_Distance"]
+    if not cs.cruiseState.available or not ext.can_valid or not ext.fresh("ACC_19", int(ACC_LEAD_STALE_S * 1000)):
       self.invalid_display_ns = ext.now
     display_valid = ns > self.invalid_display_ns
-    acc = ext.vl['ACC_19']
-    cs.cruiseState.nonAdaptive = display_valid and bool(acc['ACC_Limiter_Mode'])
-    speed = acc['ACC_Wunschgeschw_02'] * CV.KPH_TO_MS
-    cs.cruiseState.speed = speed if display_valid and speed <= 90 else 0.
-    events = []
-    for key, name in [('Setzen', 'setCruise'), ('Wiederaufnahme', 'resumeCruise'), ('Hoch', 'accelCruise'), ('Runter', 'decelCruise')]:
-      pressed = bool(v['GRA_ACC_01']['GRA_Tip_' + key])
-      if pressed != self.buttons.get(key, False):
-        events.append(structs.CarState.ButtonEvent(type=name, pressed=pressed))
-      self.buttons[key] = pressed
-    cs.buttonEvents = events
+    acc = ext.vl["ACC_19"]
+    if self.CP.pcmCruise:
+      cs.cruiseState.nonAdaptive = display_valid and bool(acc["ACC_Limiter_Mode"])
+      speed = acc["ACC_Wunschgeschw_02"] * CV.KPH_TO_MS
+      cs.cruiseState.speed = speed if display_valid and speed <= 90 else 0.
+    else:
+      cs.cruiseState.nonAdaptive = bool(v["Motor_51"]["TSK_Limiter_ausgewaehlt"])
+      cs.cruiseState.speed = 0.
+
+    cs.buttonEvents = self.create_button_events(pt, self.CCP.BUTTONS)
+    cs.lowSpeedAlert = self.update_low_speed_alert(cs.vEgo)
+
     if not display_valid or ns < self.last_ns:
       self.observation = None
       self.tracker.reset()
     elif ns != self.last_ns:
-      self.observation = self.tracker.update(ns * 1e-9, acc['Lead_Distance'])
+      self.observation = self.tracker.update(ns * 1e-9, acc["Lead_Distance"])
     self.last_ns = ns
+    self.frame += 1
     return cs
 
 
 def passive_profile(vin, firmware, fingerprint, harness):
-  """Manual receive profile for an owner-selected harness with unavailable VIN.
-  Signal lengths identify a compatible layout only. They cannot establish vehicle identity.
+  """Backward-compatible wrapper for manual layout validation.
+
+  VIN and radar firmware are deliberately not identity gates. Explicit
+  platform/harness selection is the supported manual workflow.
   """
-  from opendbc.car.vin import VIN_UNKNOWN
-  from opendbc.car.volkswagen.values import is_shared_radar
-  if harness not in (1, 2) or vin != VIN_UNKNOWN or len(firmware) != 1:
-    return False
-  fw = firmware[0]
-  if fw.address != 0x757 or fw.ecu != structs.CarParams.Ecu.fwdRadar or fw.brand != "volkswagen" or not is_shared_radar(fw.fwVersion):
-    return False
-  signatures = {0x86: 8, 0x9f: 8, 0xfc: 64, 0xfd: 8, 0x102: 48, 0x10b: 48, 0x12b: 8, 0x13d: 32, 0x3dc: 8, 0x520: 8}
-  ext = fingerprint[2 if harness == 2 else 0]
-  return all(fingerprint[0].get(a) == n for a, n in signatures.items()) and ext.get(0x300) == ext.get(0xdb) == 48
+  return profile_supported(fingerprint, harness)

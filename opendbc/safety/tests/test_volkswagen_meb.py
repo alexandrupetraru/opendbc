@@ -26,6 +26,8 @@ MSG_TA_01      = 0x26B
 MSG_ACC_19     = 0x300
 MSG_HCA_03     = 0x303
 MSG_LDW_02     = 0x397
+MSG_AWV_03     = 0x0DB
+MSG_GRA_ACC_01 = 0x12B
 
 
 class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteeringSafetyTest):
@@ -132,6 +134,9 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
               "ACC_Status_ACC": acc_status, "ACC_Anfahren": acc_anfahren,
               "ACC_Anhalten": acc_anhalten}
     return self.packer.make_can_msg_safety("ACC_18", 0, values)
+
+  def _aeb_msg(self, active, counter=0):
+    return self.packer.make_can_msg_safety("AWV_03", 2, {"AEB_Active": active, "COUNTER": counter})
 
   def _tsk_status_msg(self, enable, main_switch=True):
     if main_switch:
@@ -335,6 +340,113 @@ class TestVolkswagenMebGen2Safety(TestVolkswagenMebSafety):
   DBC = "vw_meb_2024_generated"
 
   SAFETY_PARAM = VolkswagenSafetyFlags.MEB_ALT_CRC
+
+
+class TestVolkswagenMqbevoStockSafety(TestVolkswagenMebSafetyBase):
+  DBC = "vw_mqbevo_2024_generated"
+  SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
+  SAFETY_PARAM = VolkswagenSafetyFlags.MEB_ALT_CRC | VolkswagenSafetyFlags.GATEWAY_HARNESS
+
+  TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0], [MSG_GRA_ACC_01, 2]]
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_03, MSG_LDW_02]}
+  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02)}
+
+  def test_main_switch_off_disables_controls(self):
+    for tsk_status in range(8):
+      self.safety.set_controls_allowed(True)
+      self._rx(self.packer.make_can_msg_safety("Motor_51", 0, {"TSK_Status": tsk_status}))
+      self.assertEqual(tsk_status in (3, 4, 5), self.safety.get_controls_allowed())
+
+  def test_curvature_violation(self):
+    meas = self.MAX_CURVATURE_TEST / 4
+    self.safety.set_controls_allowed(True)
+    self._reset_curvature_measurement(meas)
+    self._set_prev_desired_curvature(0)
+    self.assertFalse(self._tx(self._curvature_cmd_msg(self.MAX_CURVATURE_TEST, steer_req=True, power=50)))
+    self.assertAlmostEqual(meas * self.CURVATURE_TO_CAN, self.safety.get_desired_curvature_last(), delta=1)
+
+  def test_inactive_curvature_tracks_measured_for_reengage(self):
+    bend = self.MAX_CURVATURE_TEST / 2
+    self.safety.set_controls_allowed(True)
+    self._reset_curvature_measurement(bend)
+    self.assertTrue(self._tx(self._curvature_cmd_msg(0, steer_req=False, power=0)))
+    self.assertAlmostEqual(bend * self.CURVATURE_TO_CAN, self.safety.get_desired_curvature_last(), delta=1)
+    self.assertTrue(self._tx(self._curvature_cmd_msg(bend, steer_req=True, power=50)))
+
+  def test_cancel_and_resume_button_filter(self):
+    self._rx(self._tsk_status_msg(True, main_switch=False))
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._button_msg(resume=1, bus=2)))
+    self.assertFalse(self._tx(self._button_msg(_set=1, bus=2)))
+    self.assertTrue(self._tx(self._button_msg(cancel=1, bus=2)))
+
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._button_msg(resume=1, bus=2)))
+    self.assertTrue(self._tx(self._button_msg(_set=1, bus=2)))
+
+  def test_factory_acc_passes_and_hca_is_blocked(self):
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_ACC_18))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_AWV_03))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_HCA_03))
+
+
+class TestVolkswagenMqbevoLongSafety(TestVolkswagenMebSafety):
+  DBC = "vw_mqbevo_2024_generated"
+  SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
+  SAFETY_PARAM = VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.MEB_ALT_CRC | VolkswagenSafetyFlags.GATEWAY_HARNESS
+
+  TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0], [MSG_ACC_19, 0], [MSG_ACC_18, 0], [MSG_TA_01, 0]]
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_03, MSG_LDW_02, MSG_ACC_19, MSG_ACC_18, MSG_TA_01]}
+  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02, MSG_ACC_19, MSG_ACC_18, MSG_TA_01)}
+
+  def test_curvature_violation(self):
+    meas = self.MAX_CURVATURE_TEST / 4
+    self.safety.set_controls_allowed(True)
+    self._reset_curvature_measurement(meas)
+    self._set_prev_desired_curvature(0)
+    self.assertFalse(self._tx(self._curvature_cmd_msg(self.MAX_CURVATURE_TEST, steer_req=True, power=50)))
+    self.assertAlmostEqual(meas * self.CURVATURE_TO_CAN, self.safety.get_desired_curvature_last(), delta=1)
+
+  def test_stock_aeb_blocks_longitudinal_until_cleared(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=0)))
+    self.assertTrue(self._tx(self._accel_msg(MAX_ACCEL)))
+    self.assertTrue(self._rx(self._aeb_msg(True, counter=1)))
+    self.assertFalse(self._tx(self._accel_msg(MAX_ACCEL)))
+    self.assertFalse(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
+    self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
+
+  def test_aeb_rejects_bad_crc_and_counter(self):
+    good = self._aeb_msg(False, counter=0)
+    self.assertTrue(self._rx(good))
+    good_data = bytes(good[0].data)
+    dat = bytes([good_data[0] ^ 0xFF]) + good_data[1:48]
+    bad_crc = common.libsafety_py.make_CANPacket(MSG_AWV_03, 2, dat)
+    self.assertFalse(self._rx(bad_crc))
+    self._reset_safety_hooks()
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=0)))
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=1)))
+
+  def test_awv_low_rate_check_scales_timeout(self):
+    builders = self._rx_check_builders()
+    for _, _, build in builders:
+      self.assertTrue(self._rx(build({})))
+    self.safety.set_timer(1_000_000)
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_timer(11_000_001)
+    for _, m, build in builders:
+      if m.addr != MSG_AWV_03:
+        self.assertTrue(self._rx(build({})))
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_factory_awv_passes_and_op_longitudinal_is_blocked(self):
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_ACC_18))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_AWV_03))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_HCA_03))
 
 
 class TestVolkswagenMebIgnition(common.CanIgnitionSafetyTest):

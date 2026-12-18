@@ -149,15 +149,18 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
 
 def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
-            is_release: bool, cached_params: CarParamsT | None = None, *, tiguan_rx_harness=0):
+            is_release: bool, cached_params: CarParamsT | None = None, *, tiguan_rx_harness=0, tiguan_platform=0):
   candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
 
-  if candidate is None and tiguan_rx_harness:
-    from opendbc.car.volkswagen.tiguan import passive_profile
-    if passive_profile(vin, car_fw, fingerprints, tiguan_rx_harness):
+  from opendbc.car.volkswagen.tiguan import apply_manual_profile, profile_supported
+  harness = tiguan_rx_harness if tiguan_rx_harness in (1, 2) else 0
+  manual_tiguan = tiguan_platform == 1
+  legacy_manual = candidate is None and harness != 0
+  if manual_tiguan or legacy_manual:
+    if candidate is None or (harness in (1, 2) and profile_supported(fingerprints, harness)):
       candidate = "VOLKSWAGEN_TIGUAN_MK3"
       source, exact_match = CarParams.FingerprintSource.fixed, False
-      carlog.warning("Using manually selected passive Tiguan receive profile. Vehicle identity unverified.")
+      carlog.warning("Using manually selected Tiguan profile. Vehicle identity unverified.")
 
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
@@ -165,10 +168,12 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
 
   CarInterface = interfaces[candidate]
   CP: CarParams = CarInterface.get_params(candidate, fingerprints, car_fw, alpha_long_allowed, is_release, docs=False)
-  if candidate == "VOLKSWAGEN_TIGUAN_MK3" and tiguan_rx_harness in (1, 2):
-    if not CP.dashcamOnly or not CP.passive or CP.safetyConfigs[0].safetyModel != CarParams.SafetyModel.noOutput:
-      raise RuntimeError("Tiguan receive profile requires noOutput")
-    CP.networkLocation = "gateway" if tiguan_rx_harness == 2 else "fwdCamera"
+  if candidate == "VOLKSWAGEN_TIGUAN_MK3" and harness in (1, 2) and profile_supported(fingerprints, harness):
+    apply_manual_profile(CP, harness, alpha_long_allowed)
+    carlog.warning("Tiguan manual profile: %s harness; active longitudinal=%s.",
+                   "gateway" if harness == 2 else "camera", CP.openpilotLongitudinalControl)
+  elif manual_tiguan and harness in (1, 2):
+    carlog.warning("Tiguan manual profile requested but CAN layout did not validate; staying passive.")
   CP.carVin = vin
   CP.carFw = car_fw
   CP.fingerprintSource = source

@@ -1134,7 +1134,7 @@ class SafetyTest(SafetyTestBase):
               continue
             if {attr, current_test}.issubset({'TestHyundaiLongitudinalSafety', 'TestHyundaiLongitudinalSafetyCameraSCC', 'TestHyundaiSafetyFCEVLong'}):
               continue
-            volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb')
+            volkswagen_shared = ('TestVolkswagenMqb', 'TestVolkswagenMlb', 'TestVolkswagenMeb', 'TestVolkswagenMqbevo')
             if attr.startswith(volkswagen_shared) and current_test.startswith(volkswagen_shared):
               continue
 
@@ -1555,10 +1555,13 @@ class CarSafetyTest(SafetyTest):
         self.assertFalse(self.safety.safety_config_valid())
 
   def test_rx_lagging(self):
-    # a check lags after 10 missed messages or 1 s, whichever is longer. checks are at least 10 Hz, so it is always 1 s
-    lag_us = 1000000
+    # a check lags after 10 missed messages or 1 s, whichever is longer;
+    # explicitly low-rate checks scale the threshold with their frequency.
+    cfg = libsafety_py.libsafety.safety_a.setup.current_safety_config
     self.assertGreater(self.safety.get_rx_checks_len(), 0)
     for stale in range(self.safety.get_rx_checks_len()):
+      m = cfg.rx_checks[stale].msg[0]
+      lag_us = 10 * (1000000 // m.frequency) if m.ignore_frequency_check else 1000000
       for age, allowed in ((lag_us, True), (lag_us + 1, False)):
         with self.subTest(stale=stale, age=age):
           self._reset_safety_hooks()

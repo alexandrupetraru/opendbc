@@ -41,19 +41,22 @@ class CarController(CarControllerBase):
     self.packer_pt = CANPacker(dbc_names[Bus.pt])
     self.aeb_available = not CP.flags & VolkswagenFlags.PQ
 
-    if CP.flags & VolkswagenFlags.MEB:
+    if CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
       self.meb_long_state = mebcan.MebLongStateMachine(self.CP, self.CCP)
 
     if CP.flags & VolkswagenFlags.PQ:
       self.CCS = pqcan
     elif CP.flags & VolkswagenFlags.MLB:
       self.CCS = mlbcan
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
+      self.CCS = mebcan
     else:
       self.CCS = mqbcan
 
     self.apply_torque_last = 0
     self.apply_curvature_last = 0.
     self.steering_power_last = 0
+    self.hca_sync_frames = 0
     self.accel_last = 0.
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
@@ -69,7 +72,7 @@ class CarController(CarControllerBase):
 
     if self.frame % self.CCP.STEER_STEP == 0:
       apply_torque = 0
-      if self.CP.flags & VolkswagenFlags.MEB:
+      if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
         # Logic to avoid HCA refused state:
         #   * steering power as counter and near zero before OP lane assist deactivation
         # MEB rack can be used continuously without time limits
@@ -79,8 +82,22 @@ class CarController(CarControllerBase):
           hca_enabled = True
           # compensate the gap between measured and current curvature
           apply_curvature = actuators.curvature + (CS.curvature_meas - CC.currentCurvature)
-          apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw, CS.curvature_meas,
-                                                                   CC.latActive, self.CCP.STEER_STEP)
+          if self.CP.flags & VolkswagenFlags.MQB_EVO:
+            # The MQB Evo panda keeps its rate-limit reference at the measured
+            # curvature while inactive. Start from that value for two frames
+            # so engaging in a bend does not produce repeated refused requests.
+            if self.steering_power_last == 0:
+              self.hca_sync_frames = 2
+            if self.hca_sync_frames > 0:
+              self.hca_sync_frames -= 1
+              apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(CS.curvature_meas, CS.curvature_meas, CS.out.vEgoRaw,
+                                                                       CS.curvature_meas, CC.latActive, self.CCP.STEER_STEP)
+            else:
+              apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
+                                                                       CS.curvature_meas, CC.latActive, self.CCP.STEER_STEP)
+          else:
+            apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
+                                                                     CS.curvature_meas, CC.latActive, self.CCP.STEER_STEP)
 
           min_power = max(self.steering_power_last - self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MIN)
           max_power = min(self.steering_power_last + self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MAX)
@@ -92,7 +109,15 @@ class CarController(CarControllerBase):
         else:
           if self.steering_power_last > 0:  # keep HCA alive until steering power has reduced to zero
             hca_enabled = True
-            apply_curvature = float(np.clip(CS.curvature_meas, -self.CCP.CURVATURE_MAX, self.CCP.CURVATURE_MAX))
+            if self.CP.flags & VolkswagenFlags.MQB_EVO:
+              # Keep the wind-down command inside the same curvature jerk
+              # envelope as an active request. The safety hook otherwise drops
+              # the whole frame while the rack is powering down.
+              apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(
+                CS.curvature_meas, self.apply_curvature_last, CS.out.vEgoRaw,
+                CS.curvature_meas, True, self.CCP.STEER_STEP)
+            else:
+              apply_curvature = float(np.clip(CS.curvature_meas, -self.CCP.CURVATURE_MAX, self.CCP.CURVATURE_MAX))
             steering_power = max(self.steering_power_last - self.CCP.STEERING_POWER_STEP, 0)
           else:
             hca_enabled = False
@@ -123,7 +148,7 @@ class CarController(CarControllerBase):
         can_sends.append(mqbcan.create_eps_update(self.packer_pt, self.CAN.cam, CS.eps_stock_values, ea_simulated_torque))
 
     # Emergency Assist intervention
-    if self.CP.flags & VolkswagenFlags.MEB and self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT:
+    if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO) and self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT:
       # send capacitive steering wheel hands-on message to keep ACC resume active and control Emergency Assist
       # MEB Emergency Assist brake jerks after 30s of continued hands-off time.
       # We send the stock wheeltouch message to start the stock DM timer when openpilot latches the critical driver monitoring alert
@@ -136,11 +161,12 @@ class CarController(CarControllerBase):
 
     if self.CP.openpilotLongitudinalControl:
       if self.frame % self.CCP.ACC_CONTROL_STEP == 0:
-        if self.CP.flags & VolkswagenFlags.MEB:
+        if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
           accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX))
-          accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill = self.meb_long_state.update(CS, CC, accel)
-          can_sends.extend(mebcan.create_acc_accel_control(self.packer_pt, self.CAN.pt, self.CCP, CS.acc_type, CC.enabled,
-                                                           accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill,
+          accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held = self.meb_long_state.update(CS, CC, accel)
+          can_sends.extend(mebcan.create_acc_accel_control(self.packer_pt, self.CAN.pt, self.CP, self.CCP, CS.acc_type,
+                                                           self.meb_long_state.acc_enabled,
+                                                           accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held,
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available))
 
         else:
@@ -172,7 +198,7 @@ class CarController(CarControllerBase):
       self.distance_bar_frame = self.frame
 
     if self.frame % self.CCP.ACC_HUD_STEP == 0 and self.CP.openpilotLongitudinalControl:
-      if self.CP.flags & VolkswagenFlags.MEB:
+      if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
         fcw_alert = hud_control.visualAlert == VisualAlert.fcw
         show_distance_bars = self.frame - self.distance_bar_frame < 400
         lead_distance = 0
@@ -196,9 +222,10 @@ class CarController(CarControllerBase):
     # **** Stock ACC Button Controls **************************************** #
 
     gra_send_ready = self.CP.pcmCruise and CS.gra_stock_values["COUNTER"] != self.gra_acc_counter_last
-    if gra_send_ready and (CC.cruiseControl.cancel or CC.cruiseControl.resume):
+    resume = CC.cruiseControl.resume and not getattr(CS, "gateway_acc_fault", False)
+    if gra_send_ready and (CC.cruiseControl.cancel or resume):
       can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, self.CAN.ext, CS.gra_stock_values,
-                                                           cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
+                                                           cancel=CC.cruiseControl.cancel, resume=resume))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.CCP.STEER_MAX

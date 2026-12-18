@@ -1,0 +1,258 @@
+from types import SimpleNamespace
+import unittest
+
+from opendbc.can import CANPacker
+from opendbc.can.dbc import DBC as DBCFile
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.volkswagen import mebcan
+from opendbc.car.volkswagen.carcontroller import CarController
+from opendbc.car.volkswagen.interface import CarInterface
+from opendbc.car.volkswagen.tiguan import apply_manual_profile
+from opendbc.car.volkswagen.values import CAR, CarControllerParams, DBC
+
+MODEL = CAR.VOLKSWAGEN_TIGUAN_MK3
+LONG = structs.CarControl.Actuators.LongControlState
+
+
+def gateway_cp(alpha_long=True):
+  fp = gen_empty_fingerprint()
+  fp[0].update({0x86: 8, 0x9F: 8, 0xFC: 64, 0xFD: 8, 0x102: 48, 0x10B: 48, 0x12B: 8, 0x13D: 32, 0x3DC: 8, 0x520: 8})
+  fp[2].update({0x14D: 32, 0x300: 48, 0xDB: 48})
+  cp = CarInterface.get_params(MODEL, fp, [], alpha_long, False, False)
+  apply_manual_profile(cp, 2, alpha_long)
+  return cp
+
+
+def make_cc(enabled=True, lat_active=True, long_active=True, long_state=LONG.pid, accel=0.5, curvature=0.0, override=False,
+            resume=False, cancel=False, current_curvature=0.0):
+  cc = structs.CarControl(enabled=enabled, latActive=lat_active, longActive=long_active)
+  cc.actuators.accel = accel
+  cc.actuators.curvature = curvature
+  cc.actuators.longControlState = long_state
+  cc.currentCurvature = current_curvature
+  cc.cruiseControl.override = override
+  cc.cruiseControl.resume = resume
+  cc.cruiseControl.cancel = cancel
+  return cc.as_reader()
+
+
+def make_cs(v_ego=10., esp_standstill=False, esp_hold=False, stock_aeb=False, gateway_fault=False,
+            acc_faulted=False, steering_torque=0., curvature_meas=0.):
+  out = structs.CarState()
+  out.vEgo = out.vEgoRaw = v_ego
+  out.steeringTorque = steering_torque
+  out.steeringPressed = abs(steering_torque) > 100
+  out.stockAeb = stock_aeb
+  out.accFaulted = acc_faulted or gateway_fault
+  out.cruiseState.available = True
+  out.cruiseState.enabled = True
+  out.cruiseState.standstill = esp_hold
+  return SimpleNamespace(
+    out=out,
+    esp_standstill=esp_standstill,
+    esp_hold_confirmation=esp_hold,
+    gateway_acc_fault=gateway_fault,
+    acc_type=2,
+    travel_assist_available=False,
+    curvature_meas=curvature_meas,
+    ldw_stock_values={},
+    eps_stock_values={},
+    gra_stock_values={"COUNTER": 0},
+  )
+
+
+def decode(platform, data, message="ACC_18"):
+  msg = DBCFile(DBC[platform][Bus.pt]).name_to_msg[message]
+  raw = int.from_bytes(data, "little")
+  return {name: ((raw >> sig.start_bit) & ((1 << sig.size) - 1)) * sig.factor + sig.offset
+          for name, sig in msg.sigs.items()}
+
+
+def active_frames(packer, awv_aeb=0, awv_fcw=0):
+  pt = [
+    packer.make_can_msg("Motor_51", 0, {"TSK_Status": 3, "Accel_Pedal_Pressure": 0, "COUNTER": 0}),
+    packer.make_can_msg("ESC_51", 0, {"VL_Radgeschw": 36., "VR_Radgeschw": 36., "HL_Radgeschw": 36., "HR_Radgeschw": 36., "COUNTER": 0}),
+    packer.make_can_msg("ESC_50", 0, {"Motion_State": 1, "EPB_Status": 0, "COUNTER": 0}),
+    packer.make_can_msg("ESP_21", 0, {"COUNTER": 0}),
+    packer.make_can_msg("VMM_02", 0, {"ESP_Hold": 0, "COUNTER": 0}),
+    packer.make_can_msg("GRA_ACC_01", 0, {"COUNTER": 0}),
+    packer.make_can_msg("QFK_01", 0, {"LatCon_HCA_Status": 2, "COUNTER": 0}),
+    packer.make_can_msg("LH_EPS_03", 0, {"COUNTER": 0}),
+    packer.make_can_msg("LWI_01", 0, {"COUNTER": 0}),
+    packer.make_can_msg("Motor_14", 0, {"COUNTER": 0}),
+    packer.make_can_msg("Gateway_72", 0, {}),
+    packer.make_can_msg("ZV_02", 0, {}),
+    packer.make_can_msg("Airbag_02", 0, {}),
+    packer.make_can_msg("Blinkmodi_02", 0, {}),
+    packer.make_can_msg("Gateway_73", 0, {"GE_Fahrstufe": 8}),
+  ]
+  ext = [
+    packer.make_can_msg("ACC_18", 2, {"ACC_Status_ACC": 3, "ACC_Typ": 2, "COUNTER": 0}),
+    packer.make_can_msg("ACC_19", 2, {"Lead_Distance": 20, "ACC_Wunschgeschw_02": 60}),
+    packer.make_can_msg("AWV_03", 2, {"AEB_Active": awv_aeb, "FCW_Active": awv_fcw, "COUNTER": 0}),
+    packer.make_can_msg("LDW_02", 2, {}),
+    packer.make_can_msg("TA_01", 2, {"Travel_Assist_Available": 0, "COUNTER": 0}),
+  ]
+  return pt, ext
+
+
+class TestTiguanLongStateMachine(unittest.TestCase):
+  def setUp(self):
+    self.cp = gateway_cp()
+    self.state = mebcan.MebLongStateMachine(self.cp, CarControllerParams(self.cp))
+
+  def test_normal_request_and_inhibits(self):
+    cs = make_cs()
+    cc = make_cc()
+    accel, status, hold, braking, leaving, held = self.state.update(cs, cc, 0.6)
+    self.assertEqual((accel, status, hold, braking, leaving, held), (0.6, 3, 0, False, False, False))
+
+    for kwargs in ({"stock_aeb": True}, {"gateway_fault": True}, {"acc_faulted": True}):
+      cs = make_cs(esp_standstill=True, esp_hold=True, **kwargs)
+      accel, status, _, _, _, _ = self.state.update(cs, make_cc(accel=0.6), 0.6)
+      self.assertFalse(self.state.acc_enabled)
+      self.assertEqual(accel, self.state.CCP.ACCEL_INACTIVE)
+      self.assertEqual(status, mebcan.ACC_CTRL_ERROR if kwargs.get("gateway_fault") or kwargs.get("acc_faulted") else mebcan.ACC_CTRL_ENABLED)
+
+  def test_tiguan_stop_hold_and_launch_handoff(self):
+    cs = make_cs(v_ego=0.4)
+    cc = make_cc(long_state=LONG.stopping, accel=-0.5)
+    accel, _, hold, braking, leaving, held = self.state.update(cs, cc, -0.5)
+    self.assertEqual((accel, hold, braking, leaving, held), (-0.5, mebcan.ACC_HMS_HOLD, True, False, False))
+
+    cs = make_cs(v_ego=0., esp_standstill=True)
+    accel, _, hold, braking, leaving, held = self.state.update(cs, cc, -0.5)
+    self.assertEqual((accel, hold, braking, leaving, held), (self.state.CCP.ACCEL_INACTIVE, mebcan.ACC_HMS_HOLD, False, False, True))
+
+    # A planner restart before VMM confirms the hold must not skip HALTEN.
+    cs = make_cs(v_ego=0., esp_standstill=True, esp_hold=False)
+    accel, _, hold, braking, leaving, held = self.state.update(cs, make_cc(accel=0.3), 0.3)
+    self.assertEqual((accel, hold, braking, leaving, held),
+                     (self.state.CCP.ACCEL_INACTIVE, mebcan.ACC_HMS_HOLD, False, False, True))
+
+    cs = make_cs(v_ego=0., esp_standstill=True, esp_hold=True)
+    accel, _, hold, _, leaving, _ = self.state.update(cs, make_cc(accel=0.3), 0.3)
+    self.assertEqual((accel, hold, leaving), (0.3, mebcan.ACC_HMS_RELEASE, True))
+
+    cs = make_cs(v_ego=0., esp_standstill=True, esp_hold=False)
+    _, _, hold, _, leaving, _ = self.state.update(cs, make_cc(accel=0.3), 0.3)
+    self.assertEqual((hold, leaving), (mebcan.ACC_HMS_RELEASE, True))
+
+    cs = make_cs(v_ego=0.2, esp_standstill=False)
+    accel, _, hold, braking, leaving, _ = self.state.update(cs, make_cc(accel=0.3), 0.3)
+    self.assertEqual((accel, hold, braking, leaving), (0.3, mebcan.ACC_HMS_RAMP_RELEASE, False, False))
+
+  def test_initial_standstill_engagement_has_no_anfahren(self):
+    cs = make_cs(v_ego=0., esp_standstill=True)
+    accel, _, hold, braking, leaving, held = self.state.update(cs, make_cc(accel=0.3), 0.3)
+    self.assertEqual((accel, hold, braking, leaving, held), (0.3, mebcan.ACC_HMS_NO_REQUEST, False, False, False))
+
+
+class TestTiguanController(unittest.TestCase):
+  def setUp(self):
+    self.cp = gateway_cp()
+    self.ccp = CarControllerParams(self.cp)
+    self.controller = CarController({Bus.pt: DBC[MODEL][Bus.pt]}, self.cp)
+
+  def test_acc18_constants_and_action_bits(self):
+    packer = CANPacker(DBC[MODEL][Bus.pt])
+    _, data, _ = mebcan.create_acc_accel_control(
+      packer, 0, self.cp, self.ccp, 2, True, self.ccp.ACCEL_INACTIVE, mebcan.ACC_CTRL_ACTIVE,
+      mebcan.ACC_HMS_HOLD, False, False, True, 0., False,
+    )[0]
+    sigs = decode(MODEL, data)
+    self.assertEqual(sigs["ACC_Freilaufstrategie_TSK"], 1)
+    self.assertEqual(sigs["Accel_Boost"], 62)
+    self.assertEqual(sigs["SET_ME_0x2FE"], 0x2FE)
+    self.assertEqual(sigs["ACC_Anfahren"], 0)
+    self.assertEqual(sigs["ACC_AKTIV_regelt"], 0)
+    self.assertEqual(sigs["ACC_Anforderung_HMS"], mebcan.ACC_HMS_HOLD)
+
+    _, data, _ = mebcan.create_acc_accel_control(
+      packer, 0, self.cp, self.ccp, 2, True, 0.2, mebcan.ACC_CTRL_ACTIVE,
+      mebcan.ACC_HMS_RELEASE, False, True, False, 0., False,
+    )[0]
+    sigs = decode(MODEL, data)
+    self.assertEqual(sigs["ACC_StartStopp_Info"], 2)
+    self.assertEqual(sigs["ACC_Anfahren"], 0)
+
+  def test_controller_emits_curvature_and_longitudinal_frames(self):
+    cs = make_cs()
+    _, sends = self.controller.update(make_cc(curvature=0.01), cs, 0)
+    addresses = {addr for addr, _, _ in sends}
+    self.assertIn(0x303, addresses)
+    self.assertIn(0x14D, addresses)
+    acc = next(data for addr, data, _ in sends if addr == 0x14D)
+    self.assertEqual(decode(MODEL, acc)["ACC_Status_ACC"], mebcan.ACC_CTRL_ACTIVE)
+
+    cs.out.stockAeb = True
+    self.controller.frame = self.ccp.ACC_CONTROL_STEP
+    _, sends = self.controller.update(make_cc(), cs, 10_000_000)
+    acc = next(data for addr, data, _ in sends if addr == 0x14D)
+    sigs = decode(MODEL, acc)
+    self.assertEqual(sigs["ACC_Status_ACC"], mebcan.ACC_CTRL_ENABLED)
+    self.assertAlmostEqual(sigs["ACC_Sollbeschleunigung_02"], self.ccp.ACCEL_INACTIVE, places=2)
+
+  def test_hca_winddown_obeys_curvature_rate_limit(self):
+    cs = make_cs(curvature_meas=0.02)
+    cc = make_cc(curvature=0.02, current_curvature=0.02)
+    now = 0
+    for _ in range(20):
+      self.controller.update(cc, cs, now)
+      now += 10_000_000
+
+    cs.curvature_meas = -0.02
+    inactive = make_cc(lat_active=False, curvature=0.0, current_curvature=-0.02)
+    _, sends = self.controller.update(inactive, cs, now)
+    hca = next(data for addr, data, _ in sends if addr == 0x303)
+    sigs = decode(MODEL, hca, "HCA_03")
+    self.assertEqual(((hca[1] >> 4) & 0xF), 4)  # keep HCA active while power winds down
+    self.assertLess(sigs["Curvature"], 0.02)
+    self.assertGreater(sigs["Curvature"], 0.019)
+
+  def test_gateway_fault_blocks_resume_buttons(self):
+    cp = gateway_cp(alpha_long=False)
+    controller = CarController({Bus.pt: DBC[MODEL][Bus.pt]}, cp)
+    cs = make_cs(gateway_fault=True)
+    cs.gra_stock_values = {"COUNTER": 0}
+    cc = make_cc(enabled=True, long_active=False, resume=True)
+    _, sends = controller.update(cc, cs, 0)
+    self.assertFalse(any(addr == 0x12B for addr, _, _ in sends))
+    controller.frame = 1
+    cs.gra_stock_values = {"COUNTER": 1}
+    _, sends = controller.update(make_cc(enabled=True, long_active=False, resume=True, cancel=True), cs, 10_000_000)
+    self.assertTrue(any(addr == 0x12B for addr, _, _ in sends))
+
+  def test_active_state_parser_and_controller(self):
+    cp = gateway_cp()
+    ci = CarInterface(cp)
+    packer = CANPacker(DBC[MODEL][Bus.pt])
+    pt, ext = active_frames(packer)
+    stamp = 1_000_000_000
+    ci.update([(stamp, pt + ext)])
+    cs = ci.update([(stamp + 10_000_000, pt + ext)])
+    self.assertFalse(cs.accFaulted)
+    self.assertTrue(cs.stockAeb is False)
+    self.assertFalse(ci.CS.gateway_acc_fault)
+    self.assertAlmostEqual(cs.vEgo, 10., places=1)
+    _, sends = ci.apply(make_cc(), stamp + 20_000_000)
+    addresses = {addr for addr, _, _ in sends}
+    self.assertIn(0x303, addresses)
+    self.assertIn(0x14D, addresses)
+
+  def test_stock_aeb_and_fcw_are_reported_and_inhibit_long_control(self):
+    cp = gateway_cp()
+    ci = CarInterface(cp)
+    packer = CANPacker(DBC[MODEL][Bus.pt])
+    pt, ext = active_frames(packer, awv_aeb=1, awv_fcw=1)
+    stamp = 2_000_000_000
+    ci.update([(stamp, pt + ext)])
+    cs = ci.update([(stamp + 10_000_000, pt + ext)])
+    self.assertTrue(cs.stockAeb)
+    self.assertTrue(cs.stockFcw)
+
+    _, sends = ci.apply(make_cc(accel=1.0), stamp + 20_000_000)
+    acc = next(data for addr, data, _ in sends if addr == 0x14D)
+    sigs = decode(MODEL, acc)
+    self.assertNotIn(sigs["ACC_Status_ACC"], (mebcan.ACC_CTRL_ACTIVE, mebcan.ACC_CTRL_OVERRIDE))
+    self.assertAlmostEqual(sigs["ACC_Sollbeschleunigung_02"], self.ccp.ACCEL_INACTIVE, places=2)

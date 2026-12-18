@@ -278,9 +278,14 @@ static void tick_copy(void) {
   for (int i=0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
     RxStatus *status = &safety.rx_status[i];
     uint32_t elapsed_time = safety_get_ts_elapsed(ts, status->last_timestamp);
-    // lagging after 1s, at least 10 missed messages since RX checks are >= 10Hz (see TestSafetyConfigs)
-    // 2s of lag is worst case, since the function is called at 1Hz
-    status->lagging = elapsed_time > 1000000U;
+    // Lagging after ten missed messages. Most checks are 10Hz or faster;
+    // explicitly marked low-rate checks scale their timeout with frequency.
+    const CanMsgCheck *msg_check = &safety_setup.current_safety_config.rx_checks[i].msg[status->index];
+    uint32_t lag_threshold = 1000000U;
+    if (msg_check->ignore_frequency_check) {
+      lag_threshold = 10U * (1000000U / msg_check->frequency);
+    }
+    status->lagging = elapsed_time > lag_threshold;
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
@@ -346,6 +351,7 @@ static const safety_hook_config safety_hook_registry[] = {
   {SAFETY_SUBARU, &subaru_hooks},
   {SAFETY_VOLKSWAGEN_MQB, &volkswagen_mqb_hooks},
   {SAFETY_VOLKSWAGEN_MEB, &volkswagen_meb_hooks},
+  {SAFETY_VOLKSWAGEN_MQBEVO, &volkswagen_meb_hooks},
   {SAFETY_NISSAN, &nissan_hooks},
   {SAFETY_NOOUTPUT, &nooutput_hooks},
   {SAFETY_HYUNDAI_LEGACY, &hyundai_legacy_hooks},

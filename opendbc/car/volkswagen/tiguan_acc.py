@@ -1,4 +1,4 @@
-"""Read-only status for the Tiguan Mk3. Never use these observations to request a release."""
+"""Factory ACC/AEB status and parser hygiene for the Tiguan Mk3."""
 from collections import Counter
 
 from opendbc.can import CANParser
@@ -57,20 +57,48 @@ class TiguanParser(CANParser):
 class FactoryAcc:
   def __init__(self):
     self.fault = False
+    self.gateway_fault = False
+    self.gateway_latched = False
+    self.tsk_fault = False
+    self.radar = None
+    self.tsk = None
+    self.complete = False
+    self.disagree = False
+    self.hold_requested = False
+    self.vmm_hold = False
+    self.esp_hold = False
+    self.awv_unavailable = None
 
-  def update(self, pt: TiguanParser, ext: TiguanParser, cs):
+  def update(self, pt: TiguanParser, ext: TiguanParser, cs, gateway=False):
     # The gateway can substitute ACC frames on bus 0 while the radar on bus 2
     # reports a fault. TSK alone can remain in standby or regulation for minutes.
-    self.radar = ext.vl['ACC_18']['ACC_Status_ACC'] if ext.fresh('ACC_18') else None
-    self.tsk = pt.vl['Motor_51']['TSK_Status'] if pt.fresh('Motor_51') else None
+    radar_fresh = ext.fresh('ACC_18')
+    tsk_fresh = pt.fresh('Motor_51')
+    radar_batch = ext.vl_all['ACC_18']['ACC_Status_ACC'] if radar_fresh else []
+    tsk_batch = pt.vl_all['Motor_51']['TSK_Status'] if tsk_fresh else []
+    self.radar = ext.vl['ACC_18']['ACC_Status_ACC'] if radar_fresh else None
+    self.tsk = pt.vl['Motor_51']['TSK_Status'] if tsk_fresh else None
     self.complete = self.radar is not None and self.tsk is not None
     self.disagree = self.complete and self.radar != self.tsk
-    # Preserve a transient fault even if another frame in this batch clears it.
-    if any(v in (6, 7) for batch in (ext.vl_all['ACC_18']['ACC_Status_ACC'], pt.vl_all['Motor_51']['TSK_Status']) for v in batch):
-      self.fault = True
-    elif self.complete and self.radar not in (6, 7) and self.tsk not in (6, 7):
-      self.fault = False
+
+    # A gateway radar status 7 is irreversible for the lifetime of the state
+    # instance. Status 6 remains a transient fault, including when a healthy
+    # frame follows it in the same parser cycle.
+    if radar_fresh:
+      if gateway and 7 in radar_batch:
+        self.gateway_latched = True
+      if self.gateway_latched or self.radar in (6, 7) or any(v in (6, 7) for v in radar_batch):
+        self.gateway_fault = True
+      elif self.gateway_fault:
+        self.gateway_fault = False
+    if tsk_fresh:
+      if self.tsk in (6, 7) or any(v in (6, 7) for v in tsk_batch):
+        self.tsk_fault = True
+      elif self.tsk_fault:
+        self.tsk_fault = False
+    self.fault = self.gateway_fault or self.tsk_fault
     cs.accFaulted = self.fault
+
     cruise = cs.cruiseState
     cruise.available = not self.fault and self.radar in (2, 3, 4) and self.tsk in (2, 3, 4)
     cruise.enabled = cruise.available and self.radar in (3, 4) and self.tsk in (3, 4)

@@ -347,7 +347,14 @@ static bool steer_curvature_cmd_checks(int desired_curvature, int steer_power, b
     violation = violation || inactive_curvature_violation || controls_violation;
   }
 
-  if (violation) {
+  if (limits.inactive_curvature_is_measured) {
+    // Sustain lateral control in a bend and disengage from it both start from
+    // measured curvature. Keep the rate-limit reference there whenever no
+    // HCA request is active, not only after a violation.
+    if (violation || !safety.controls_allowed || !steer_control_enabled) {
+      safety.curvature_state.desired_last = safety.curvature_state.meas.values[0];
+    }
+  } else if (violation) {
     safety.curvature_state.desired_last = 0;
   }
 

@@ -101,7 +101,7 @@ class CarControllerParams:
         "laneAssistDeactivTrailer": 5,  # "Lane Assist: no function with trailer"
       }
 
-    elif CP.flags & VolkswagenFlags.MEB:
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
       self.LDW_STEP = 10                  # LDW_02 message frequency 10Hz
       self.ACC_HUD_STEP = 6
       self.KLR_01_STEP = 6                # KLR_01 message frequency 17Hz
@@ -118,7 +118,8 @@ class CarControllerParams:
       self.ACCEL_INACTIVE = 3.01  # m/s^2
       self.JERK_LIMIT = 4.0  # m/s^3
 
-      self.shifter_values = can_define.dv["Getriebe_11"]["GE_Fahrstufe"]
+      gear_msg = "Gateway_73" if CP.flags & VolkswagenFlags.ALT_GEAR else "Getriebe_11"
+      self.shifter_values = can_define.dv[gear_msg]["GE_Fahrstufe"]
       self.hca_status_values = can_define.dv["QFK_01"]["LatCon_HCA_Status"]
 
       self.BUTTONS = [
@@ -216,6 +217,7 @@ class WMI(StrEnum):
 class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   MEB_ALT_CRC = 2
+  GATEWAY_HARNESS = 16
 
 
 class VolkswagenFlags(IntFlag):
@@ -232,6 +234,7 @@ class VolkswagenFlags(IntFlag):
   MEB = 16
   MEB_GEN2 = 128
   MQB_EVO_GEN2 = 512
+  MQB_EVO = 1024
 
 
 @dataclass
@@ -251,6 +254,18 @@ class VolkswagenMQBPlatformConfig(PlatformConfig):
   # on camera-integrated cars, as we lose too many ECUs to reliably identify the vehicle
   chassis_codes: set[str] = field(default_factory=set)
   wmis: set[WMI] = field(default_factory=set)
+
+
+@dataclass
+class VolkswagenMQBevoPlatformConfig(PlatformConfig):
+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'vw_mqbevo_generated', Bus.radar: 'vw_mqbevo_generated'})
+  chassis_codes: set[str] = field(default_factory=set)
+  wmis: set[WMI] = field(default_factory=set)
+
+  def init(self):
+    self.flags |= VolkswagenFlags.MQB_EVO
+    if self.flags & VolkswagenFlags.MQB_EVO_GEN2:
+      self.dbc_dict = {Bus.pt: 'vw_mqbevo_2024_generated', Bus.radar: 'vw_mqbevo_2024_generated'}
 
 
 @dataclass
@@ -325,7 +340,7 @@ class VWCarDocs(CarDocs):
 # FW_VERSIONS for that existing CAR.
 
 class CAR(Platforms):
-  config: VolkswagenMQBPlatformConfig | VolkswagenPQPlatformConfig | VolkswagenMEBPlatformConfig
+  config: VolkswagenMQBPlatformConfig | VolkswagenMQBevoPlatformConfig | VolkswagenPQPlatformConfig | VolkswagenMEBPlatformConfig
 
   VOLKSWAGEN_ARTEON_MK1 = VolkswagenMQBPlatformConfig(
     [
@@ -472,10 +487,10 @@ class CAR(Platforms):
     chassis_codes={"5N", "AD", "AX", "BW"},
     wmis={WMI.VOLKSWAGEN_EUROPE_SUV, WMI.VOLKSWAGEN_MEXICO_SUV},
   )
-  # Passive research platform. Empty docs intentionally exclude it from the consumer support list.
-  VOLKSWAGEN_TIGUAN_MK3 = VolkswagenMQBPlatformConfig(
+  # Manual-select platform. Empty docs intentionally exclude it from the consumer support list.
+  VOLKSWAGEN_TIGUAN_MK3 = VolkswagenMQBevoPlatformConfig(
     [], VolkswagenCarSpecs(wheelbase=2.681), chassis_codes={"CT"}, wmis={WMI.VOLKSWAGEN_EUROPE_SUV},
-    dbc_dict={Bus.pt: "vw_mqbevo_2024_generated"}, flags=VolkswagenFlags.MQB_EVO_GEN2,
+    flags=VolkswagenFlags.MQB_EVO_GEN2,
   )
   VOLKSWAGEN_TOURAN_MK2 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Volkswagen Touran 2016-23")],

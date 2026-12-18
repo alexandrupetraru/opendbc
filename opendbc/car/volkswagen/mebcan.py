@@ -1,9 +1,28 @@
+from types import SimpleNamespace
+
 from opendbc.car import Bus, structs
 from opendbc.can import CANDefine
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.volkswagen.values import DBC
+from opendbc.car.volkswagen.values import CAR, DBC, VolkswagenFlags
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+
+ACC_CTRL_ERROR    = 6
+ACC_CTRL_OVERRIDE = 4
+ACC_CTRL_ACTIVE   = 3
+ACC_CTRL_ENABLED  = 2
+ACC_CTRL_DISABLED = 0
+
+ACC_HMS_RAMP_RELEASE = 5
+ACC_HMS_RELEASE      = 4
+ACC_HMS_HOLD         = 1
+ACC_HMS_NO_REQUEST   = 0
+
+ACC_HUD_ERROR    = 6
+ACC_HUD_OVERRIDE = 4
+ACC_HUD_ACTIVE   = 3
+ACC_HUD_ENABLED  = 2
+ACC_HUD_DISABLED = 0
 
 
 def create_steering_control(packer, bus, apply_curvature, lkas_enabled, power=0):
@@ -59,21 +78,34 @@ def create_lka_hud_control(packer, bus, ldw_stock_values, lat_active, steering_p
   return packer.make_can_msg("LDW_02", bus, values)
 
 
-ACC_HUD_ERROR    = 6
-ACC_HUD_OVERRIDE = 4
-ACC_HUD_ACTIVE   = 3
-ACC_HUD_ENABLED  = 2
-ACC_HUD_DISABLED = 0
+def create_acc_buttons_control(packer, bus, gra_stock_values, cancel=False, resume=False):
+  # Carry all stock configuration through, but never echo a driver's button
+  # press back to the ACC ECU.
+  values = {s: v for s, v in gra_stock_values.items() if s not in ("CHECKSUM", "COUNTER")}
+  values.update({
+    "COUNTER": (gra_stock_values["COUNTER"] + 1) % 16,
+    "GRA_Abbrechen": cancel,
+    "GRA_Tip_Wiederaufnahme": resume,
+    "GRA_Tip_Setzen": False,
+    "GRA_Tip_Hoch": False,
+    "GRA_Tip_Runter": False,
+    "GRA_Verstellung_Zeitluecke": 0,
+  })
+  if "GRA_Tip_Stufe_2" in values:
+    values["GRA_Tip_Stufe_2"] = 0
+  return packer.make_can_msg("GRA_ACC_01", bus, values)
 
 
 class MebLongStateMachine:
   HOLD_RELEASE_SPEED = 5 * CV.KPH_TO_MS
 
   def __init__(self, CP, CCP):
+    self.tiguan_mk3 = CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3
     self.CCP = CCP
     self.RAMP_FRAMES = 10 // CCP.ACC_CONTROL_STEP  # 100 ms
 
     self.disengage_ramp_counter = 0  # always ramp when disengaging
+    self.acc_enabled = False
 
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.acc_status_vals = {v: k for k, v in can_define.dv['ACC_18']['ACC_Status_ACC'].items()}
@@ -81,6 +113,10 @@ class MebLongStateMachine:
 
     self.prev_acc_hold_type = self.acc_hold_type_vals['KEINE_ANFORDERUNG']  # no request
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']  # last acc status, read by HUD msg
+
+  def _holding_complete(self, CS) -> bool:
+    # Tiguan Gen 2 confirms through VMM_02.ESP_Hold rather than ESP_21.
+    return CS.esp_standstill if self.tiguan_mk3 else CS.esp_hold_confirmation
 
   def _get_acc_status(self, CS, CC) -> int:
     # stateless
@@ -104,6 +140,8 @@ class MebLongStateMachine:
     # HMS_Status leaves holding as soon as we send anfahren, so keep driving off until we leave standstill
     driving_off = self.prev_acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and CS.esp_standstill
     starting = CC.actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or driving_off)
+    waiting_for_hold = (self.tiguan_mk3 and self.prev_acc_hold_type == self.acc_hold_type_vals['HALTEN'] and
+                        CC.actuators.longControlState == LongCtrlState.pid and CS.esp_standstill and not starting)
     long_active = CC.longActive and not CS.out.accFaulted  # catches it one frame earlier, not sure if needed
 
     if not long_active:
@@ -119,7 +157,7 @@ class MebLongStateMachine:
       was_engaged = self.disengage_ramp_counter == self.RAMP_FRAMES
       self.disengage_ramp_counter = self.RAMP_FRAMES  # prep ramp if we disengage
 
-      if stopping:
+      if stopping or waiting_for_hold:
         acc_hold_type = self.acc_hold_type_vals['HALTEN']  # stopping/stopped, allowed at any time
       elif starting:
         acc_hold_type = self.acc_hold_type_vals['ANFAHREN']  # resume after reaching full stop
@@ -137,29 +175,42 @@ class MebLongStateMachine:
 
     return acc_hold_type
 
-  def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool]:
-    acc_status = self._get_acc_status(CS, CC)
-    acc_hold_type = self._get_hold_type(CS, CC)
+  def reset(self):
+    self.disengage_ramp_counter = 0
+    self.prev_acc_hold_type = self.acc_hold_type_vals['KEINE_ANFORDERUNG']
+    self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']
+    self.acc_enabled = False
+
+  def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool, bool]:
+    # Inhibit a stale request in the same cycle a factory AEB or ACC fault
+    # is detected. The safety hook independently blocks non-inactive frames.
+    inhibited = bool(CS.out.stockAeb) or bool(getattr(CS, "gateway_acc_fault", False)) or bool(CS.out.accFaulted)
+    self.acc_enabled = bool(CC.enabled) and not inhibited
+    effective_cc = CC if not inhibited else SimpleNamespace(
+      enabled=False, longActive=False, cruiseControl=CC.cruiseControl, actuators=CC.actuators,
+    )
+    acc_status = self._get_acc_status(CS, effective_cc)
+    acc_hold_type = self._get_hold_type(CS, effective_cc)
 
     # transition to inactive accel and jerks as soon as we enter ESP standstill
     requesting_hold = acc_hold_type == self.acc_hold_type_vals['HALTEN']
-    held = requesting_hold and CS.esp_hold_confirmation
-    if not CC.enabled or held:
+    held = requesting_hold and self._holding_complete(CS)
+    if not effective_cc.enabled or held:
       accel = self.CCP.ACCEL_INACTIVE
 
     # hold requested but the car hasn't reached standstill yet
-    braking_to_stop = requesting_hold and not CS.esp_hold_confirmation
+    braking_to_stop = requesting_hold and not self._holding_complete(CS)
 
     # driving off from a hold
     leaving_standstill = acc_hold_type == self.acc_hold_type_vals['ANFAHREN']
 
     self.prev_acc_hold_type = acc_hold_type
     self.acc_status = acc_status
-    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill
+    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held
 
 
-def create_acc_accel_control(packer, bus, CCP, acc_type, acc_enabled, accel, acc_status, acc_hold_type,
-                             braking_to_stop, leaving_standstill, speed, travel_assist_available):
+def create_acc_accel_control(packer, bus, CP, CCP, acc_type, acc_enabled, accel, acc_status, acc_hold_type,
+                             braking_to_stop, leaving_standstill, held, speed, travel_assist_available):
   # active longitudinal control disables one pedal driving (regen mode) while using overriding mechanism
   # error mitigation when stopping or stopped: (newer gen cars can be very sensitive)
   # - send 0 m stopping distance for cars in kind of parameterized stopping mode (stopping accel -0.2 seen for those cars)
@@ -169,20 +220,24 @@ def create_acc_accel_control(packer, bus, CCP, acc_type, acc_enabled, accel, acc
   # - stopping command sent while requesting stop but ESP is not in standstill
   commands = []
 
-  # ACC_Anhalteweg: when stopping: MEB: values <> 0 the car can execute a hard brake probably if target is too close, MQBEvo: value 0 results in hard brake
-  terminal_rollout = 0
+  # ACC_Anhalteweg: MEB uses 0; MQB Evo Gen 2 uses 0.5 m to avoid its
+  # observed hard-brake response to a zero terminal rollout.
+  terminal_rollout = 0.5 if CP.flags & VolkswagenFlags.MQB_EVO else 0
+  full_stop_no_start = held and not leaving_standstill
+  regulating = acc_status in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE)
 
   values = {
     "ACC_Typ":                    acc_type,
     "ACC_Status_ACC":             acc_status,
-    "ACC_StartStopp_Info":        acc_enabled,
+    "ACC_StartStopp_Info":        2 if (acc_enabled and leaving_standstill and CP.flags & VolkswagenFlags.MQB_EVO) else (1 if acc_enabled else 0),
     "ACC_Sollbeschleunigung_02":  accel,
     "ACC_zul_Regelabw_unten":     0,
     "ACC_zul_Regelabw_oben":      0,
-    "ACC_neg_Sollbeschl_Grad_02": CCP.JERK_LIMIT if accel != CCP.ACCEL_INACTIVE else 0,
-    "ACC_pos_Sollbeschl_Grad_02": CCP.JERK_LIMIT if accel != CCP.ACCEL_INACTIVE else 0,
-    # NOTE: gen1 stock sets this while launching, gen2 stock never does
-    "ACC_Anfahren":               1 if leaving_standstill else 0,
+    "ACC_neg_Sollbeschl_Grad_02": CCP.JERK_LIMIT if regulating and not full_stop_no_start else 0,
+    "ACC_pos_Sollbeschl_Grad_02": CCP.JERK_LIMIT if regulating and not full_stop_no_start else 0,
+    # Tiguan Gen 2 stock uses only the HMS launch request; other platforms
+    # retain the separate ACC_Anfahren bit.
+    "ACC_Anfahren":               0 if CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3 else int(leaving_standstill),
     "ACC_Anhalten":               1 if braking_to_stop else 0,
     "ACC_Anhalteweg":             terminal_rollout if braking_to_stop else 20.46,
     "ACC_Anforderung_HMS":        acc_hold_type,
@@ -192,6 +247,19 @@ def create_acc_accel_control(packer, bus, CCP, acc_type, acc_enabled, accel, acc
     "SET_ME_0X1":                 0x1,
     "SET_ME_0X9":                 0x9,
   }
+
+  if CP.flags & VolkswagenFlags.MEB_GEN2:
+    values["SET_ME_0x2FE"] = 0x2FE
+
+  if CP.flags & VolkswagenFlags.MQB_EVO_GEN2:
+    # Stock ACC_18 constants measured in every factory ACC state on the
+    # owner's Tiguan. Without the freewheel strategy the drivetrain coasted
+    # under small positive requests instead of following them.
+    values.update({
+      "ACC_Freilaufstrategie_TSK": 1,
+      "Accel_Boost": 62,
+      "SET_ME_0x2FE": 0x2FE,
+    })
 
   commands.append(packer.make_can_msg("ACC_18", bus, values))
 

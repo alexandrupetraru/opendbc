@@ -110,6 +110,15 @@ class CarControllerParams:
       self.STEERING_POWER_MAX = 50        # HCA_03 maximum steering power, percentage
       self.STEERING_POWER_MIN = 4         # HCA_03 minimum steering power, percentage
       self.STEERING_POWER_STEP = 2        # HCA_03 steering power counter steps
+      if CP.flags & VolkswagenFlags.MQB_EVO:
+        # The Gen 2 rack releases HCA to READY for 10-40 ms about once per
+        # second while Travel Assist is inactive. A loaded release during a
+        # low-speed driver override can latch QFK_01 status 6. At low speed,
+        # cap power only near straight ahead (or during a driver override) so
+        # genuine turns keep the full 50% authority.
+        self.STEERING_POWER_LOW_SPEED = 7.0  # m/s (25 km/h)
+        self.STEERING_POWER_LOW_CURVATURE_BP = [0.003, 0.01]  # 1/m
+        self.STEERING_POWER_LOW_CURVATURE_V = [25, self.STEERING_POWER_MAX]
 
       self.CURVATURE_MAX = 0.195          # Max curvature for steering command, m^-1
       self.CURVATURE_LIMITS = CurvatureSteeringLimits(self.CURVATURE_MAX)

@@ -99,10 +99,16 @@ class CarController(CarControllerBase):
             apply_curvature = self.CCP.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
                                                                      CS.curvature_meas, CC.latActive, self.CCP.STEER_STEP)
 
+          power_max = self.CCP.STEERING_POWER_MAX
+          if self.CP.flags & VolkswagenFlags.MQB_EVO and CS.out.vEgoRaw < self.CCP.STEERING_POWER_LOW_SPEED:
+            power_max = int(np.interp(abs(apply_curvature), self.CCP.STEERING_POWER_LOW_CURVATURE_BP,
+                                      self.CCP.STEERING_POWER_LOW_CURVATURE_V))
+            if CS.out.steeringPressed:
+              power_max = min(power_max, self.CCP.STEERING_POWER_LOW_CURVATURE_V[0])
           min_power = max(self.steering_power_last - self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MIN)
           max_power = min(self.steering_power_last + self.CCP.STEERING_POWER_STEP, self.CCP.STEERING_POWER_MAX)
           target_power_driver = int(np.interp(abs(CS.out.steeringTorque), [self.CCP.STEER_DRIVER_ALLOWANCE, self.CCP.STEER_DRIVER_MAX],
-                                                                          [self.CCP.STEERING_POWER_MAX, self.CCP.STEERING_POWER_MIN]))
+                                                                          [power_max, self.CCP.STEERING_POWER_MIN]))
           target_power = int(np.interp(CS.out.vEgo, [0., 0.5], [self.CCP.STEERING_POWER_MIN, target_power_driver]))
           steering_power = min(max(target_power, min_power), max_power)
 

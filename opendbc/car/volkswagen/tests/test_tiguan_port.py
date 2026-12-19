@@ -8,7 +8,7 @@ from opendbc.car.volkswagen import mebcan
 from opendbc.car.volkswagen.carcontroller import CarController
 from opendbc.car.volkswagen.interface import CarInterface
 from opendbc.car.volkswagen.tiguan import apply_manual_profile
-from opendbc.car.volkswagen.values import CAR, CarControllerParams, DBC
+from opendbc.car.volkswagen.values import CAR, CarControllerParams, DBC, VolkswagenFlags
 
 MODEL = CAR.VOLKSWAGEN_TIGUAN_MK3
 LONG = structs.CarControl.Actuators.LongControlState
@@ -228,6 +228,87 @@ class TestTiguanController(unittest.TestCase):
     self.assertEqual(((hca[1] >> 4) & 0xF), 4)  # keep HCA active while power winds down
     self.assertLess(sigs["Curvature"], 0.02)
     self.assertGreater(sigs["Curvature"], 0.019)
+
+  def test_mqb_evo_low_speed_power_cap_matches_recorded_override(self):
+    # Reproduces the owner's 19 Dec fault window: 1.3 m/s, driver torque
+    # climbing from 0.43 to 1.63 Nm while HCA was still near full power.
+    cc = make_cc(curvature=0.001, current_curvature=0.0)
+    cs = make_cs(v_ego=1.3, steering_torque=0.0, curvature_meas=0.0)
+    now = 0
+
+    def step_hca():
+      nonlocal now
+      sends = []
+      for _ in range(self.ccp.STEER_STEP):
+        _, step_sends = self.controller.update(cc, cs, now)
+        sends.extend(step_sends)
+        now += 10_000_000
+      return next(data for addr, data, _ in sends if addr == 0x303)
+
+    for _ in range(20):
+      step_hca()
+
+    powers = []
+    for torque in (43, 60, 74, 83, 87, 90, 96, 102, 114, 134, 163):
+      cs.out.steeringTorque = float(torque)
+      cs.out.steeringPressed = torque > self.ccp.STEER_DRIVER_ALLOWANCE
+      hca = step_hca()
+      powers.append(round(decode(MODEL, hca, "HCA_03")["Power"]))
+
+    self.assertLessEqual(max(powers), 25)
+    self.assertLessEqual(powers[-1], 22)
+
+    # A low-speed turn keeps the full 50% authority.
+    cs.out.steeringTorque = 0.0
+    cs.out.steeringPressed = False
+    cs.out.vEgo = cs.out.vEgoRaw = 5.7
+    cs.curvature_meas = 0.03
+    cc = make_cc(curvature=0.03, current_curvature=0.03)
+    for _ in range(20):
+      step_hca()
+    hca = step_hca()
+    self.assertEqual(round(decode(MODEL, hca, "HCA_03")["Power"]), 50)
+
+    # A driver override in that low-speed turn reduces the ceiling to 25%.
+    cs.out.steeringTorque = 150.0
+    cs.out.steeringPressed = True
+    for _ in range(20):
+      step_hca()
+    self.assertLessEqual(round(decode(MODEL, step_hca(), "HCA_03")["Power"]), 25)
+
+    # Above 25 km/h the low-speed ceiling does not apply.
+    cs.out.steeringTorque = 0.0
+    cs.out.steeringPressed = False
+    cs.curvature_meas = 0.0
+    cc = make_cc(curvature=0.001, current_curvature=0.0)
+    cs.out.vEgo = cs.out.vEgoRaw = 10.0
+    for _ in range(20):
+      step_hca()
+    hca = step_hca()
+    self.assertEqual(round(decode(MODEL, hca, "HCA_03")["Power"]), 50)
+
+    # Entering the low-speed region never snaps power down in one frame.
+    cs.out.vEgo = cs.out.vEgoRaw = 1.3
+    hca = step_hca()
+    self.assertEqual(round(decode(MODEL, hca, "HCA_03")["Power"]), 48)
+
+  def test_meb_low_speed_power_is_unchanged(self):
+    cp = gateway_cp()
+    cp.flags = (cp.flags & ~int(VolkswagenFlags.MQB_EVO)) | int(VolkswagenFlags.MEB)
+    cp.carFingerprint = str(CAR.VOLKSWAGEN_ID4_MK2)
+    ccp = CarControllerParams(cp)
+    self.assertFalse(hasattr(ccp, "STEERING_POWER_LOW_SPEED"))
+
+    controller = CarController({Bus.pt: DBC[CAR.VOLKSWAGEN_ID4_MK2][Bus.pt]}, cp)
+    cc = make_cc(curvature=0.001, current_curvature=0.0)
+    cs = make_cs(v_ego=1.3, steering_torque=0.0, curvature_meas=0.0)
+    now = 0
+    for _ in range(50):
+      controller.update(cc, cs, now)
+      now += 10_000_000
+    _, sends = controller.update(cc, cs, now)
+    hca = next(data for addr, data, _ in sends if addr == 0x303)
+    self.assertEqual(round(decode(MODEL, hca, "HCA_03")["Power"]), ccp.STEERING_POWER_MAX)
 
   def test_gateway_fault_blocks_resume_buttons(self):
     cp = gateway_cp(alpha_long=False)

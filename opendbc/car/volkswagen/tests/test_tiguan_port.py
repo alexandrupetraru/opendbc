@@ -39,7 +39,7 @@ def make_cc(enabled=True, lat_active=True, long_active=True, long_state=LONG.pid
 
 
 def make_cs(v_ego=10., esp_standstill=False, esp_hold=False, stock_aeb=False, gateway_fault=False,
-            acc_faulted=False, steering_torque=0., curvature_meas=0.):
+            acc_faulted=False, steering_torque=0., curvature_meas=0., hms_holding=None):
   out = structs.CarState()
   out.vEgo = out.vEgoRaw = v_ego
   out.steeringTorque = steering_torque
@@ -53,6 +53,7 @@ def make_cs(v_ego=10., esp_standstill=False, esp_hold=False, stock_aeb=False, ga
     out=out,
     esp_standstill=esp_standstill,
     esp_hold_confirmation=esp_hold,
+    hms_holding=esp_hold if hms_holding is None else hms_holding,
     gateway_acc_fault=gateway_fault,
     acc_type=2,
     travel_assist_available=False,
@@ -149,6 +150,59 @@ class TestTiguanLongStateMachine(unittest.TestCase):
     cs = make_cs(v_ego=0., esp_standstill=True)
     accel, _, hold, braking, leaving, held = self.state.update(cs, make_cc(accel=0.3), 0.3)
     self.assertEqual((accel, hold, braking, leaving, held), (0.3, mebcan.ACC_HMS_NO_REQUEST, False, False, False))
+
+  def test_release_ramp_cannot_restart_from_esp_hold_pulse(self):
+    # A launch followed by motion, then a late ESP_Hold pulse with HMS already released.
+    held = make_cs(v_ego=0., esp_standstill=True, esp_hold=True)
+    self.state.update(held, make_cc(long_state=LONG.stopping), -0.5)
+    self.assertEqual(self.state.update(held, make_cc(), 0.3)[2], mebcan.ACC_HMS_RELEASE)
+    self.assertEqual(self.state.update(make_cs(v_ego=0.02), make_cc(), 0.7)[2], mebcan.ACC_HMS_RAMP_RELEASE)
+    pulse = make_cs(v_ego=0.04, esp_hold=True, hms_holding=False)
+    _, _, hold, _, leaving, _ = self.state.update(pulse, make_cc(), 0.83)
+    self.assertEqual((hold, leaving), (mebcan.ACC_HMS_RAMP_RELEASE, False))
+
+  def test_aborted_stop_cannot_launch_during_ramp(self):
+    # The plan resumed before the car finished stopping. ESP_Hold rises after the ramp began.
+    rolling = make_cs(v_ego=0.04)
+    self.state.update(rolling, make_cc(long_state=LONG.stopping), -0.55)
+    self.assertEqual(self.state.update(rolling, make_cc(), 0.1)[2], mebcan.ACC_HMS_RAMP_RELEASE)
+    for holding in (False, True):
+      cs = make_cs(v_ego=0., esp_standstill=True, esp_hold=True, hms_holding=holding)
+      _, _, hold, _, leaving, _ = self.state.update(cs, make_cc(), 0.16)
+      self.assertEqual((hold, leaving), (mebcan.ACC_HMS_RAMP_RELEASE, False))
+    # A new stop and a confirmed hold can start normally.
+    self.assertEqual(self.state.update(cs, make_cc(long_state=LONG.stopping), -0.5)[2], mebcan.ACC_HMS_HOLD)
+    self.assertEqual(self.state.update(cs, make_cc(), 0.2)[2], mebcan.ACC_HMS_RELEASE)
+
+  def test_new_launch_needs_both_hold_signals(self):
+    cs = make_cs(v_ego=0., esp_standstill=True, esp_hold=True, hms_holding=False)
+    self.state.update(cs, make_cc(long_state=LONG.stopping), -0.5)
+    accel, _, hold, _, leaving, held = self.state.update(cs, make_cc(), 0.3)
+    self.assertEqual((accel, hold, leaving, held), (self.state.CCP.ACCEL_INACTIVE, mebcan.ACC_HMS_HOLD, False, True))
+    cs.hms_holding = True
+    self.assertEqual(self.state.update(cs, make_cc(), 0.3)[2], mebcan.ACC_HMS_RELEASE)
+
+  def test_stale_command_on_loss_of_cruise_availability(self):
+    # ACC_18 goes to shutdown before TSK follows and before the next carControl.
+    ci = CarInterface(self.cp)
+    packer = CANPacker(DBC[MODEL][Bus.pt])
+    pt, ext = active_frames(packer)
+    stamp = 1_000_000_000
+    self.assertTrue(ci.update([(stamp, pt + ext)]).cruiseState.available)
+    cc = make_cc(accel=0.96)
+    for frame in range(self.state.CCP.ACC_CONTROL_STEP):
+      ci.apply(cc, stamp + frame * 10_000_000)
+
+    shutdown = packer.make_can_msg("ACC_18", 2, {"ACC_Status_ACC": 5, "ACC_Typ": 2, "COUNTER": 1})
+    cs = ci.update([(stamp + 20_000_000, [shutdown])])
+    self.assertFalse(cs.cruiseState.available)
+    self.assertFalse(cs.accFaulted)  # Status 6 has not arrived yet.
+    _, sends = ci.apply(cc, stamp + 20_000_000)
+    acc = decode(MODEL, next(data for addr, data, _ in sends if addr == 0x14D))
+    self.assertEqual(acc["ACC_Status_ACC"], mebcan.ACC_CTRL_DISABLED)
+    self.assertEqual(acc["ACC_Anforderung_HMS"], mebcan.ACC_HMS_RAMP_RELEASE)
+    self.assertEqual(acc["ACC_StartStopp_Info"], 0)
+    self.assertAlmostEqual(acc["ACC_Sollbeschleunigung_02"], self.state.CCP.ACCEL_INACTIVE)
 
 
 class TestTiguanButtonEnable(unittest.TestCase):

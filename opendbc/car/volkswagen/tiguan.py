@@ -149,6 +149,7 @@ class TiguanState(CarStateBase):
     self.travel_assist_available = False
     self.esp_standstill = False
     self.esp_hold_confirmation = False
+    self.hms_holding = False
     self.gateway_acc_fault = False
     self.stock_aeb = False
     self.stock_fcw = False
@@ -272,7 +273,10 @@ class TiguanState(CarStateBase):
     cs.stockFcw = self.stock_fcw
 
     self.esp_standstill = pt.fresh("ESC_50") and v["ESC_50"]["Motion_State"] == 3
-    self.esp_hold_confirmation = pt.fresh("VMM_02") and bool(v["VMM_02"]["ESP_Hold"])
+    vmm_fresh = pt.fresh("VMM_02")
+    self.esp_hold_confirmation = vmm_fresh and bool(v["VMM_02"]["ESP_Hold"])
+    # As on MEB Gen 2, the hold manager reports its own state separately from ESP_Hold.
+    self.hms_holding = vmm_fresh and v["VMM_02"]["HMS_Status"] == 1
     drive_mode = cs.gearShifter == structs.CarState.GearShifter.drive
     self.factory.update(pt, ext, cs, gateway=gateway, drive_mode=drive_mode)
     # openpilot longitudinal must not reconstruct an active ACC request from

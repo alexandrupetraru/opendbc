@@ -219,6 +219,31 @@ class TestFactoryAcc(unittest.TestCase):
       self.assertFalse(self.tick(200, *self.pair(hold=1)).cruiseState.standstill)
       self.assertFalse(self.ci.CP.autoResumeSng)
 
+  def test_tiguan_hold_feedback(self):
+    self.setup_bus(2, alpha_long=True)
+    for state in range(16):
+      with self.subTest(state=state):
+        frame = self.msg('VMM_02', 0, {'ESP_Hold': 1, 'HMS_Status': state})
+        self.assertEqual(frame[1][24] >> 4, state)
+        self.tick(state * 20, *self.pair(), frame)
+        self.assertTrue(self.ci.CS.esp_hold_confirmation)
+        self.assertEqual(self.ci.CS.hms_holding, state == 1)
+
+  def test_tiguan_hold_feedback_requires_fresh_accepted_frame(self):
+    self.setup_bus(2, alpha_long=True)
+
+    def held():
+      return self.msg('VMM_02', 0, {'ESP_Hold': 1, 'HMS_Status': 1})
+
+    self.tick(0, *self.pair(), held())
+    self.assertTrue(self.ci.CS.hms_holding)
+    self.tick(20, *self.pair(), self._corrupt_first_byte(held()))
+    self.assertFalse(self.ci.CS.hms_holding)
+    self.tick(40, *self.pair(), held())
+    self.assertTrue(self.ci.CS.hms_holding)
+    self.tick(140, *self.pair())
+    self.assertFalse(self.ci.CS.hms_holding)
+
   def test_display_reacquisition(self):
     self.setup_bus(2)
 

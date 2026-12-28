@@ -115,7 +115,7 @@ class MebLongStateMachine:
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']  # last acc status, read by HUD msg
 
   def _holding_complete(self, CS) -> bool:
-    # Tiguan Gen 2 confirms through VMM_02.ESP_Hold rather than ESP_21.
+    # Tiguan uses ESC standstill for the end of braking. Launch has its own confirmation below.
     return CS.esp_standstill if self.tiguan_mk3 else CS.esp_hold_confirmation
 
   def _get_acc_status(self, CS, CC) -> int:
@@ -140,6 +140,10 @@ class MebLongStateMachine:
     # HMS_Status leaves holding as soon as we send anfahren, so keep driving off until we leave standstill
     driving_off = self.prev_acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and CS.esp_standstill
     starting = CC.actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or driving_off)
+    if self.tiguan_mk3 and self.prev_acc_hold_type != ACC_HMS_RELEASE:
+      # ESP_Hold can pulse during or after a ramp. Only start from our own
+      # confirmed hold. An ongoing launch already moves HMS out of holding.
+      starting = starting and self.prev_acc_hold_type == ACC_HMS_HOLD and CS.hms_holding
     waiting_for_hold = (self.tiguan_mk3 and self.prev_acc_hold_type == self.acc_hold_type_vals['HALTEN'] and
                         CC.actuators.longControlState == LongCtrlState.pid and CS.esp_standstill and not starting)
     long_active = CC.longActive and not CS.out.accFaulted  # catches it one frame earlier, not sure if needed
@@ -184,7 +188,9 @@ class MebLongStateMachine:
   def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool, bool]:
     # Inhibit a stale request in the same cycle a factory AEB or ACC fault
     # is detected. The safety hook independently blocks non-inactive frames.
-    inhibited = bool(CS.out.stockAeb) or bool(getattr(CS, "gateway_acc_fault", False)) or bool(CS.out.accFaulted)
+    # card sees the new factory status before controlsd can withdraw the previous command.
+    inhibited = (CS.out.stockAeb or getattr(CS, "gateway_acc_fault", False) or CS.out.accFaulted or
+                 (self.tiguan_mk3 and not CS.out.cruiseState.available))
     self.acc_enabled = bool(CC.enabled) and not inhibited
     effective_cc = CC if not inhibited else SimpleNamespace(
       enabled=False, longActive=False, cruiseControl=CC.cruiseControl, actuators=CC.actuators,

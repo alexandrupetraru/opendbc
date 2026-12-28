@@ -5,7 +5,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
-from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
+from opendbc.car.volkswagen.values import CAR, CanBus, CarControllerParams, VolkswagenFlags
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -62,6 +62,10 @@ class CarController(CarControllerBase):
     self.distance_bar_frame = 0
     self.gra_acc_counter_last = None
     self.hca_mitigation = HCAMitigation(self.CCP)
+    self.tiguan_chime = (CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3 and CP.openpilotLongitudinalControl
+                         and CP.flags & VolkswagenFlags.MQB_EVO_GEN2 and not CP.passive and not CP.dashcamOnly
+                         and self.CAN.ext == 2 and self.CCS is mebcan)
+    self.last_tiguan_prompt = None
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -197,8 +201,21 @@ class CarController(CarControllerBase):
       hud_alert = 0
       if hud_control.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw):
         hud_alert = self.CCP.LDW_MESSAGES["laneAssistTakeOver"]
+      options = {}
+      if self.tiguan_chime and hud_control.audibleAlert == structs.CarControl.HUDControl.AudibleAlert.prompt:
+        # One normal HUD frame per prompt. Require a second of quiet so a
+        # missing frame inside the brief request cannot produce another gong.
+        if self.last_tiguan_prompt is None or (self.frame - self.last_tiguan_prompt) * DT_CTRL >= 1.:
+          c = CS.out
+          # cruiseControl.cancel is normally high throughout non-PCM cruise.
+          options["sound_alert"] = (CC.enabled and CC.longActive and c.canValid and c.cruiseState.available and c.cruiseState.enabled and c.vEgo >= 8.
+                                    and hud_control.visualAlert == VisualAlert.none and not (hud_control.leftLaneDepart or hud_control.rightLaneDepart)
+                                    and not (c.gasPressed or c.brakePressed or c.standstill or c.steeringPressed or c.leftBlinker or c.rightBlinker
+                                             or c.stockFcw or c.stockAeb or c.accFaulted or c.carNotReady or c.cruiseState.nonAdaptive
+                                             or CC.driverMonitoringEscalation or CC.cruiseControl.override))
+        self.last_tiguan_prompt = self.frame  # consume suppressed requests too
       can_sends.append(self.CCS.create_lka_hud_control(self.packer_pt, self.CAN.pt, CS.ldw_stock_values, CC.latActive,
-                                                       CS.out.steeringPressed, hud_alert, hud_control))
+                                                       CS.out.steeringPressed, hud_alert, hud_control, **options))
 
     if hud_control.leadDistanceBars != self.lead_distance_bars_last:
       self.distance_bar_frame = self.frame

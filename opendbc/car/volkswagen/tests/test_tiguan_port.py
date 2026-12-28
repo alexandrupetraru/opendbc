@@ -70,6 +70,88 @@ def decode(platform, data, message="ACC_18"):
           for name, sig in msg.sigs.items()}
 
 
+class TestTiguanChime(unittest.TestCase):
+  def setUp(self):
+    self.cp = gateway_cp()
+    self.cs = make_cs(v_ego=18.)
+    self.cs.out.canValid = True
+    self.cc = make_cc(cancel=True).as_builder()  # cancel is set under non-PCM cruise
+    self.cc.hudControl.audibleAlert = "prompt"
+
+  def controller(self):
+    return CarController({Bus.pt: DBC[MODEL][Bus.pt]}, self.cp)
+
+  def test_only_one_hud_bit_for_one_frame(self):
+    for phase in range(10):
+      plain, sound = self.controller(), self.controller()
+      changes = []
+      for i in range(180):
+        self.cc.hudControl.audibleAlert = "none"
+        a, ref = plain.update(self.cc.as_reader(), self.cs, i * 10_000_000)
+        if phase <= i < phase + 25 or i >= phase + 140:
+          self.cc.hudControl.audibleAlert = "prompt"
+        b, actual = sound.update(self.cc.as_reader(), self.cs, i * 10_000_000)
+        self.assertEqual(a.to_dict(), b.to_dict())
+        for want, got in zip(ref, actual, strict=True):
+          if want == got:
+            continue
+          self.assertEqual((want[0], want[2], got[0], got[2]), (0x397, 0, 0x397, 0))
+          self.assertEqual(int.from_bytes(want[1], "little") ^ int.from_bytes(got[1], "little"), 1 << 12)
+          fields = decode(MODEL, got[1], "LDW_02")
+          self.assertEqual((fields["LDW_Gong"], fields["LDW_Texte"]), (1, 0))
+          changes.append(i)
+      first = 10 if phase else 0
+      self.assertEqual(changes, [first, first + 140])
+
+  def test_a_missing_prompt_update_cannot_retrigger_the_gong(self):
+    for phase in range(10):
+      ctl = self.controller()
+      hits = []
+      for tick in range(40):
+        gap = 20 if phase else 10
+        self.cc.hudControl.audibleAlert = "prompt" if phase <= tick < phase + 25 and tick != gap else "none"
+        _, frames = ctl.update(self.cc.as_reader(), self.cs, tick * 10_000_000)
+        hits.extend(tick for addr, data, _ in frames if addr == 0x397 and decode(MODEL, data, "LDW_02")["LDW_Gong"])
+      self.assertEqual(hits, [10 if phase else 0])
+
+  def test_suppressed_request_never_plays_later(self):
+    for obj, field, value in (
+      (self.cc, "enabled", False), (self.cc, "longActive", False), (self.cc, "driverMonitoringEscalation", True),
+      (self.cc.hudControl, "visualAlert", "fcw"), (self.cc.hudControl, "visualAlert", "steerRequired"),
+      (self.cc.hudControl, "leftLaneDepart", True), (self.cc.hudControl, "rightLaneDepart", True),
+      (self.cs.out, "stockAeb", True), (self.cs.out, "stockFcw", True), (self.cs.out, "canValid", False),
+      (self.cs.out.cruiseState, "available", False), (self.cs.out.cruiseState, "enabled", False), (self.cs.out.cruiseState, "nonAdaptive", True),
+      (self.cs.out, "accFaulted", True), (self.cs.out, "brakePressed", True), (self.cs.out, "gasPressed", True),
+      (self.cs.out, "leftBlinker", True), (self.cs.out, "steeringPressed", True), (self.cs.out, "vEgo", 0.),
+    ):
+      with self.subTest(field=field, value=value):
+        ctl = self.controller()
+        original = getattr(obj, field)
+        setattr(obj, field, value)
+        for tick in range(31):
+          if tick == 1:
+            setattr(obj, field, original)
+          _, frames = ctl.update(self.cc.as_reader(), self.cs, tick * 10_000_000)
+          for addr, data, _ in frames:
+            if addr == 0x397:
+              self.assertEqual(decode(MODEL, data, "LDW_02")["LDW_Gong"], 0)
+            if addr == 0x300 and tick == 0 and value == "fcw":
+              self.assertEqual(decode(MODEL, data, "ACC_19")["ACC_Akustischer_Fahrerhinweis"], 3)
+
+  def test_no_other_profile_or_tone(self):
+    for key, value in (("openpilotLongitudinalControl", False), ("passive", True), ("dashcamOnly", True),
+                       ("networkLocation", "fwdCamera"), ("carFingerprint", CAR.VOLKSWAGEN_ID4_MK2)):
+      self.cp = gateway_cp()
+      setattr(self.cp, key, value)
+      self.assertFalse(self.controller().tiguan_chime)
+    self.cp = gateway_cp()
+    for tone in ("none", "engage", "disengage", "refuse", "promptRepeat", "warningImmediate"):
+      self.cc.hudControl.audibleAlert = tone
+      _, frames = self.controller().update(self.cc.as_reader(), self.cs, 0)
+      data = next(d for a, d, _ in frames if a == 0x397)
+      self.assertEqual(decode(MODEL, data, "LDW_02")["LDW_Gong"], 0)
+
+
 def active_frames(packer, awv_aeb=0, awv_fcw=0):
   pt = [
     packer.make_can_msg("Motor_51", 0, {"TSK_Status": 3, "Accel_Pedal_Pressure": 0, "COUNTER": 0}),

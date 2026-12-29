@@ -33,10 +33,18 @@ TIMEOUT = 0.35         # s without a range or wheel speed
 SETTLE = 0.45          # s, the speed of a new target is only usable after this
 MIN_DISTANCE = 0.3     # m
 
+# While stock ACC drives and is content with the distance, it keeps 1.27 to 1.45 times the distance it shows for the
+# selected level, at all speeds and for levels 2, 3 and 5
+GAP_SCALE = 1.36
+MAX_GAP = 68.                               # m, as shown. The signal is invalid from 69
+MAX_ACCEL = 3.                              # m/s^2, neutral and error are above
+SPEED_MARGIN = 1.                           # km/h above the set speed, where it brakes for that and not for a vehicle
+
 OBJECT_LATERAL_BIAS = {"A": 1.0, "B": 0.3}  # m
 OBJECT_RANGE_TOLERANCE = (3., 0.06)         # m, and as a fraction of the range
 OBJECT_SPEED_TOLERANCE = 3.                 # m/s
 MIN_MOVING_SPEED = 3.                       # m/s
+ACC_ACTIVE = 3
 ACC_FAULTS = (6, 7)
 PUBLISH_STEP = 5                            # 20 Hz
 
@@ -190,6 +198,21 @@ class TiguanRadar:
     elif self.acc.vl_all["ACC_19"]["Lead_Distance"]:
       self.tracker.measure(t, lead_range(self.acc.vl["ACC_19"]["Lead_Distance"]))
 
+  def _factory_acc(self) -> structs.RadarData.FactoryAcc:
+    """VW's own ACC keeps calculating while openpilot drives, for the same vehicle and with the real relative speed."""
+    ret = structs.RadarData.FactoryAcc()
+    display, request = self.acc.vl["ACC_19"], self.acc.vl["ACC_18"]
+    distance = lead_range(display["Lead_Distance"])
+    level = int(display["ACC_Gesetzte_Zeitluecke"])
+    shown = display[f"Zeitluecke_{level}"] if 1 <= level <= 5 else 0.
+    if (distance is not None and request["ACC_Status_ACC"] == ACC_ACTIVE and request["ACC_Sollbeschleunigung_02"] <= MAX_ACCEL
+        and 1. < shown < MAX_GAP and self.tracker.speed * CV.MS_TO_KPH < display["ACC_Wunschgeschw_02"] + SPEED_MARGIN):
+      ret.active = True
+      ret.accel = request["ACC_Sollbeschleunigung_02"]
+      ret.distance = max(distance, MIN_DISTANCE)
+      ret.gap = shown * GAP_SCALE
+    return ret
+
   def _publish(self) -> structs.RadarDataT:
     ret = structs.RadarData()
     # No vehicle ahead is normal. VW's own fault states reach openpilot as accFaulted, see tiguan_acc.FactoryAcc
@@ -197,6 +220,7 @@ class TiguanRadar:
       ret.errors.canError = True
       return ret
 
+    ret.factoryAcc = self._factory_acc()
     target = self.tracker.target(self.now_ns * 1e-9)
     if target is not None:
       # Where this car is heading at the target, to choose between vehicles side by side

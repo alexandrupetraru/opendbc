@@ -7,7 +7,7 @@ from opendbc.car.volkswagen.interface import CarInterface
 from opendbc.car.volkswagen.tests.test_tiguan_objects import frames as object_frames
 from opendbc.car.volkswagen.tiguan import apply_manual_profile
 from opendbc.car.volkswagen.tiguan_radar import (
-  DBC_SCALE, OBJECT_LATERAL_BIAS, RANGE_DELAY, RANGE_OFFSET, RANGE_SCALE, SETTLE, TIMEOUT, RangeTracker, lead_range,
+  DBC_SCALE, GAP_SCALE, OBJECT_LATERAL_BIAS, RANGE_DELAY, RANGE_OFFSET, RANGE_SCALE, SETTLE, TIMEOUT, RangeTracker, lead_range,
 )
 from opendbc.car.volkswagen.values import CAR, DBC, CarControllerParams, NetworkLocation
 
@@ -150,6 +150,7 @@ class TestTiguanRadar(unittest.TestCase):
     self.drive = Drive()
     self.frame = 0
     self.gear, self.status, self.yaw_rate = "D", 3, 0.
+    self.accel, self.level, self.shown_gap, self.set_speed = -1.2, 4, 40., 130.
     self.objects = None
 
   def wheels(self):
@@ -162,10 +163,13 @@ class TestTiguanRadar(unittest.TestCase):
       "ESC_51": self.wheels(),
       "ESC_50": self.pack("ESC_50", 0, {"Yaw_Rate": abs(self.yaw_rate), "Yaw_Rate_Sign": int(self.yaw_rate < 0.)}),
       "gear": self.pack(self.ri.tiguan.gear, 0, {"GE_Fahrstufe": gear[self.gear]}),
-      "ACC_18": self.pack("ACC_18", self.bus, {"ACC_Status_ACC": self.status}),
+      "ACC_18": self.pack("ACC_18", self.bus, {"ACC_Status_ACC": self.status, "ACC_Sollbeschleunigung_02": self.accel}),
     }
     if self.frame % RANGE_STEP == 0:
-      result["ACC_19"] = self.pack("ACC_19", self.bus, {"Lead_Distance": raw_range(self.drive.sent)})
+      values = {"Lead_Distance": raw_range(self.drive.sent), "ACC_Gesetzte_Zeitluecke": self.level, "ACC_Wunschgeschw_02": self.set_speed}
+      if 1 <= self.level <= 5:
+        values[f"Zeitluecke_{self.level}"] = self.shown_gap
+      result["ACC_19"] = self.pack("ACC_19", self.bus, values)
     return result
 
   def run_for(self, seconds, change=None, **accel):
@@ -205,6 +209,41 @@ class TestTiguanRadar(unittest.TestCase):
         self.assertEqual(point.yRel, 0.)
         self.assertAlmostEqual(point.dRel, self.drive.distance, delta=.8)
         self.assertAlmostEqual(point.vRel, -8., delta=.8)
+
+  def test_request_of_the_factory_acc(self):
+    for bus in (2, 0):
+      with self.subTest(bus=bus):
+        self.setup_bus(bus)
+        self.drive = Drive(distance=60., speed=20., lead_speed=12.)
+        acc = self.run_for(1.)[-1].factoryAcc
+        self.assertTrue(acc.active)
+        self.assertAlmostEqual(acc.accel, -1.2, delta=.01)
+        self.assertAlmostEqual(acc.gap, 40. * GAP_SCALE, delta=.2)
+        self.assertAlmostEqual(acc.distance, self.drive.sent, delta=.6)
+
+  def test_request_is_there_before_the_speed_of_a_new_vehicle(self):
+    self.drive.lead_x = 1e6
+    empty = self.run_for(1., lambda f: f.update({"ACC_19": self.pack("ACC_19", self.bus, {"Lead_Distance": 0.})}) if "ACC_19" in f else None)
+    self.assertFalse(empty[-1].factoryAcc.active)
+    self.drive.lead_x, self.drive.lead_v = self.drive.x + 70., 0.
+    self.drive.past = [70.] * 40
+    out = self.run_for(.3)
+    self.assertTrue(out[-1].factoryAcc.active)
+    self.assertEqual(len(out[-1].points), 0)
+
+  def test_no_request_without_a_reason(self):
+    cases = {
+      "standby": {"status": 2}, "overridden": {"status": 4}, "fault": {"status": 6}, "neutral": {"accel": 3.005}, "no level": {"level": 0},
+      "unknown level": {"level": 7}, "no gap": {"shown_gap": 0.}, "invalid gap": {"shown_gap": 68.985}, "faster than the set speed": {"set_speed": 60.},
+    }
+    for name, change in cases.items():
+      with self.subTest(name):
+        self.setup_bus(2)
+        for key, value in change.items():
+          setattr(self, key, value)
+        self.assertFalse(self.run_for(1.)[-1].factoryAcc.active)
+    self.setup_bus(2)
+    self.assertFalse(self.run_for(1., lambda f: f.pop("ACC_18"))[-1].factoryAcc.active)
 
   def test_no_vehicle_is_not_an_error(self):
     self.drive.lead_x = 1e6

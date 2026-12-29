@@ -303,6 +303,14 @@ struct CarState {
 struct RadarData @0x888ad6581cf0aacb {
   errors @3 :Error;
   points @1 :List(RadarPoint);
+  factoryAcc @4 :FactoryAcc;  # what the car's own ACC asks for, for the vehicle that it has selected
+
+  struct FactoryAcc {
+    active @0 :Bool;       # it follows a vehicle, and all fields are valid
+    accel @1 :Float32;     # m/s^2
+    distance @2 :Float32;  # m from the front bumper, valid from the first range of a new target
+    gap @3 :Float32;       # m, the distance it keeps at this speed with the driver's setting
+  }
 
   struct Error {
     canError @0 :Bool;

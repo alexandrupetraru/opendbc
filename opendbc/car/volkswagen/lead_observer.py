@@ -1,4 +1,5 @@
-"""Offline ACC_19 observer adapted from alexandrupetraru/opendbc 9c709c1c (MIT).
+"""Offline ACC_19 observer adapted from alexandrupetraru/opendbc 9c709c1c (MIT). Superseded by tiguan_radar, whose
+calibration is measured. Only for replays that reproduce earlier branches.
 The cluster range has no lateral coordinate and is never published as a RadarPoint.
 """
 ACC_LEAD_ADDR = 0x300           # ACC_19

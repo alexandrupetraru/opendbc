@@ -102,6 +102,19 @@ class TestTiguan(unittest.TestCase):
         self.assertEqual(type(ci.CS).__name__, "TiguanState")
         self.assertEqual(type(ci.CC).__name__, "CarController")
 
+  def test_radar_needs_the_setting_and_openpilot_longitudinal(self):
+    camera, gateway = layouts()
+    for fingerprint, harness, alpha, radar, used in ((gateway, 2, True, True, True), (gateway, 2, True, False, False),
+                                                     (gateway, 2, False, True, False), (camera, 1, True, True, False)):
+      with self.subTest(harness=harness, alpha=alpha, radar=radar):
+        result = (None, fingerprint, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)
+        with patch("opendbc.car.car_helpers.fingerprint", return_value=result):
+          ci = get_car(None, None, None, alpha, False, tiguan_rx_harness=harness, tiguan_platform=1, tiguan_radar=radar)
+        self.assertEqual(ci.CP.radarUnavailable, not used)
+        self.assertEqual(ci.RadarInterface(ci.CP).tiguan is not None, used)
+        if used:
+          self.assertEqual(ci.CP.radarDelay, 0.)
+
   def test_manual_camera_profile_stays_passive(self):
     camera, _ = layouts()
     result = (None, camera, VIN_UNKNOWN, [], structs.CarParams.FingerprintSource.can, True)

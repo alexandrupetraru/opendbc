@@ -319,6 +319,9 @@ struct RadarData @0x888ad6581cf0aacb {
     yRel @2 :Float32;    # m
     vRel @3 :Float32;    # m/s
 
+    selected @7 :Bool;      # the one target the car's own ACC has selected
+    corroborated @8 :Bool;  # the selected target is a moving vehicle, and yRel is measured
+
     deprecated :group {
       aRel @4 :Float32; # m/s^2
       yvRel @5 :Float32; # m/s

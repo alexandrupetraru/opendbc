@@ -252,10 +252,7 @@ class TestFactoryAcc(unittest.TestCase):
 
     for t in range(0, 601, 60):
       self.tick(t, *self.pair(), display(), self.msg('LDW_02', 2, {}), self.msg('AWV_03', 2, {}))
-    self.assertIsNotNone(self.ci.CS.observation)
     self.assertEqual(self.tick(620, *self.pair(6), display()).cruiseState.speed, 0.)
-    self.assertIsNone(self.ci.CS.observation)
     self.assertEqual(self.tick(630, *self.pair()).cruiseState.speed, 0.)
     self.assertGreater(self.tick(640, *self.pair(), display()).cruiseState.speed, 0.)
-    self.assertIsNone(self.ci.CS.observation)
     self.assertEqual(self.tick(1140, *self.pair()).cruiseState.speed, 0.)

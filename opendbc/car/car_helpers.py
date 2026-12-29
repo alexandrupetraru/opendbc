@@ -149,7 +149,7 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
 
 def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
-            is_release: bool, cached_params: CarParamsT | None = None, *, tiguan_rx_harness=0, tiguan_platform=0):
+            is_release: bool, cached_params: CarParamsT | None = None, *, tiguan_rx_harness=0, tiguan_platform=0, tiguan_radar=False):
   candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
 
   from opendbc.car.volkswagen.tiguan import apply_manual_profile, profile_supported
@@ -177,9 +177,9 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
   CP: CarParams = CarInterface.get_params(candidate, fingerprints, car_fw, alpha_long_allowed, is_release, docs=False)
   layout_valid = harness in (1, 2) and profile_supported(fingerprints, harness)
   if manual_tiguan and layout_valid:
-    apply_manual_profile(CP, harness, alpha_long_allowed)
-    carlog.warning("Tiguan manual profile: %s harness; active longitudinal=%s.",
-                   "gateway" if harness == 2 else "camera", CP.openpilotLongitudinalControl)
+    apply_manual_profile(CP, harness, alpha_long_allowed, tiguan_radar)
+    carlog.warning("Tiguan manual profile: %s harness; active longitudinal=%s; radar=%s.",
+                   "gateway" if harness == 2 else "camera", CP.openpilotLongitudinalControl, not CP.radarUnavailable)
   elif manual_tiguan and harness in (1, 2):
     carlog.warning("Tiguan manual profile requested but CAN layout did not validate; staying passive.")
   CP.carVin = vin

@@ -1,7 +1,8 @@
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.car.volkswagen.values import DBC, VolkswagenFlags, CanBus
+from opendbc.car.volkswagen.tiguan_radar import TiguanRadar
+from opendbc.car.volkswagen.values import CAR, DBC, VolkswagenFlags, CanBus
 
 NO_OBJECT_ID = 0
 LANE_TYPES = ("Same_Lane", "Left_Lane", "Right_Lane")
@@ -27,6 +28,13 @@ class RadarInterface(RadarInterfaceBase):
     if CP.flags & VolkswagenFlags.MEB and not self.CP.radarUnavailable:
       self.rcp = CANParser(DBC[CP.carFingerprint][Bus.radar], [("MEB_Distance_01", 25)], CanBus(CP).cam)
       self.trigger_msg = self.rcp.dbc.name_to_msg["MEB_Distance_01"].address
+
+    self.tiguan: TiguanRadar | None = None
+    if CP.carFingerprint == CAR.VOLKSWAGEN_TIGUAN_MK3 and not self.CP.radarUnavailable:
+      self.tiguan = TiguanRadar(CP)
+
+  def update(self, can_strings):
+    return super().update(can_strings) if self.tiguan is None else self.tiguan.update(can_strings)
 
   def _update(self, rcp, updated_messages):
     ret = structs.RadarData()

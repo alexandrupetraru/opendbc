@@ -9,12 +9,13 @@ from opendbc.can import CANDefine
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase, CarStateBase
-from opendbc.car.volkswagen.lead_observer import AccLeadTracker, ACC_LEAD_STALE_S
 from opendbc.car.volkswagen.tiguan_acc import FactoryAcc, TiguanParser
 from opendbc.car.volkswagen.values import (
   CAR, CarControllerParams, DBC, NetworkLocation, TransmissionType,
   VolkswagenFlags, VolkswagenSafetyFlags,
 )
+
+DISPLAY_TIMEOUT_MS = 500  # ACC_19
 
 PROFILE_SIGNATURES = {
   0x86: 8,
@@ -60,7 +61,7 @@ def configure(cp, fingerprint):
   cp.pcmCruise = True
   cp.autoResumeSng = False
   cp.openpilotLongitudinalControl = cp.alphaLongitudinalAvailable = False
-  cp.radarUnavailable = True  # ACC_19 is a single cluster range, never a native track list
+  cp.radarUnavailable = True
   cp.transmissionType = TransmissionType.direct
   cp.steerControlType = structs.CarParams.SteerControlType.curvature
   cp.steerAtStandstill = True
@@ -89,8 +90,11 @@ def configure(cp, fingerprint):
   return cp
 
 
-def apply_manual_profile(cp, harness, alpha_long):
-  """Apply an explicit camera or gateway harness before constructing the interface."""
+def apply_manual_profile(cp, harness, alpha_long, radar=False):
+  """Apply an explicit camera or gateway harness before constructing the interface.
+
+  With radar, openpilot longitudinal also uses the vehicle that VW's ACC has selected (tiguan_radar).
+  """
   if cp.carFingerprint != CAR.VOLKSWAGEN_TIGUAN_MK3:
     return False
 
@@ -98,7 +102,9 @@ def apply_manual_profile(cp, harness, alpha_long):
     cp.networkLocation = NetworkLocation.gateway
     cp.dashcamOnly = False
     cp.passive = False
-    cp.radarUnavailable = True
+    cp.radarUnavailable = not (radar and alpha_long)
+    if not cp.radarUnavailable:
+      cp.radarDelay = 0.  # already projected to the time it is published
     cp.alphaLongitudinalAvailable = True
     cp.openpilotLongitudinalControl = bool(alpha_long)
     cp.pcmCruise = not cp.openpilotLongitudinalControl
@@ -137,10 +143,7 @@ class TiguanState(CarStateBase):
     self.gear = "Gateway_73" if CP.flags & VolkswagenFlags.ALT_GEAR else "Getriebe_11"
     self.gears = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv[self.gear]["GE_Fahrstufe"]
     self.factory = FactoryAcc()
-    self.tracker = AccLeadTracker()
-    self.last_ns = 0
     self.invalid_display_ns = 0
-    self.observation = None
     self.curvature_meas = 0.
     self.hca_fault_latched = False
     self.lane_assist = (False, False)
@@ -302,7 +305,7 @@ class TiguanState(CarStateBase):
       cs.cruiseState.standstill = False
 
     ns = ext.ts_nanos["ACC_19"]["Lead_Distance"]
-    if not cs.cruiseState.available or not ext.can_valid or not ext.fresh("ACC_19", int(ACC_LEAD_STALE_S * 1000)):
+    if not cs.cruiseState.available or not ext.can_valid or not ext.fresh("ACC_19", DISPLAY_TIMEOUT_MS):
       self.invalid_display_ns = ext.now
     display_valid = ns > self.invalid_display_ns
     acc = ext.vl["ACC_19"]
@@ -317,12 +320,6 @@ class TiguanState(CarStateBase):
     cs.buttonEvents = self.create_button_events(pt, self.CCP.BUTTONS)
     cs.lowSpeedAlert = self.update_low_speed_alert(cs.vEgo)
 
-    if not display_valid or ns < self.last_ns:
-      self.observation = None
-      self.tracker.reset()
-    elif ns != self.last_ns:
-      self.observation = self.tracker.update(ns * 1e-9, acc["Lead_Distance"])
-    self.last_ns = ns
     self.frame += 1
     return cs
 

@@ -142,6 +142,7 @@ class TiguanState(CarStateBase):
     self.invalid_display_ns = 0
     self.observation = None
     self.curvature_meas = 0.
+    self.hca_fault_latched = False
     self.lane_assist = (False, False)
     self.frame = 0
 
@@ -192,7 +193,7 @@ class TiguanState(CarStateBase):
   def get_can_parsers(CP):
     dbc = DBC[CP.carFingerprint][Bus.pt]
     pt = [("Blinkmodi_02", 1), ("Motor_51", 50), ("Motor_54", 10), ("ESC_50", 50), ("ESC_51", 50),
-          ("ESP_21", 50), ("VMM_02", 50)]
+          ("ESP_21", 50), ("VMM_02", 50), ("QFK_01", 100)]
     ext = [
       ("ACC_18", 50),
       ("ACC_19", 16),
@@ -230,11 +231,14 @@ class TiguanState(CarStateBase):
     cs.yawRate = -signed("ESC_50", "Yaw_Rate", "Yaw_Rate_Sign") * CV.DEG_TO_RAD
     self.curvature_meas = -signed("QFK_01", "Curvature", "Curvature_VZ")
 
-    hca_status = v["QFK_01"]["LatCon_HCA_Status"]
-    # Tiguan Mk3 EPS faults are recoverable: hold over as temporary until the
-    # rack reports READY/ACTIVE again, as validated on the Sunnypilot branch.
-    cs.steerFaultTemporary = hca_status not in (2, 4)
-    cs.steerFaultPermanent = False
+    # A rack FAULT can persist across engagements and be present on the first frame.
+    # Check every accepted sample, even if a later frame in the batch reports READY.
+    # The stock hard-fault event disables both axes and blocks re-entry despite driver torque.
+    hca_states = self.CCP.hca_status_values
+    if any(hca_states.get(s) == "FAULT" for s in pt.vl_all["QFK_01"]["LatCon_HCA_Status"]):
+      self.hca_fault_latched = True
+    cs.steerFaultPermanent = self.hca_fault_latched
+    cs.steerFaultTemporary = not self.hca_fault_latched and hca_states.get(v["QFK_01"]["LatCon_HCA_Status"]) not in ("READY", "ACTIVE")
 
     gear_raw = v[self.gear]["GE_Fahrstufe"]
     cs.gearShifter = self.parse_gear_shifter(self.gears.get(gear_raw))

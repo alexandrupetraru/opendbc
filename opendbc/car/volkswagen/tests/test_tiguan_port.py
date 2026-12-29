@@ -287,6 +287,53 @@ class TestTiguanLongStateMachine(unittest.TestCase):
     self.assertAlmostEqual(acc["ACC_Sollbeschleunigung_02"], self.state.CCP.ACCEL_INACTIVE)
 
 
+class TestTiguanSteeringFault(unittest.TestCase):
+  def setUp(self):
+    self.packer = CANPacker(DBC[MODEL][Bus.pt])
+    self.stamp = 1_000_000_000
+
+  def tick(self, ci, *statuses):
+    self.stamp += 10_000_000
+    frames = [self.packer.make_can_msg("QFK_01", 0, {"LatCon_HCA_Status": status}) for status in statuses]
+    cs = ci.update([(self.stamp, frames)])
+    return cs.steerFaultTemporary, cs.steerFaultPermanent
+
+  def test_loaded_release_and_driver_takeover(self):
+    ci = CarInterface(gateway_cp())
+    # Drive 129: ordinary brief READY periods recovered. The last one ended in FAULT.
+    for status in (4, 2, 2, 4, 2, 2):
+      self.assertEqual(self.tick(ci, status), (False, False))
+    self.assertEqual(self.tick(ci, 6), (False, True))
+    self.assertEqual(self.tick(ci), (False, True))
+    self.assertEqual(self.tick(ci, 6), (False, True))
+    # No automatic recovery or re-entry on a stray healthy or transient sample.
+    for status in (2, 4, 1, 5, 7):
+      self.assertEqual(self.tick(ci, status), (False, True))
+    self.assertEqual(self.tick(CarInterface(gateway_cp()), 2), (False, False))
+
+  def test_fault_on_first_update_and_mixed_batches(self):
+    for alpha_long in (False, True):
+      for status in (3, 6):
+        for batch in ((status,), (status, 2), (4, status, 4)):
+          with self.subTest(alpha_long=alpha_long, batch=batch):
+            ci = CarInterface(gateway_cp(alpha_long))
+            self.assertEqual(self.tick(ci, *batch), (False, True))
+            self.assertEqual(self.tick(ci, 2), (False, True))
+
+  def test_transient_and_rejected_frames_do_not_latch(self):
+    ci = CarInterface(gateway_cp())
+    self.assertEqual(self.tick(ci), (True, False))
+    for status in (0, 1, 5, 7):
+      self.assertEqual(self.tick(ci, status), (True, False))
+      self.assertEqual(self.tick(ci, 2), (False, False))
+    addr, data, _ = self.packer.make_can_msg("QFK_01", 0, {"LatCon_HCA_Status": 6})
+    corrupt = bytes([data[0] ^ 1]) + data[1:]
+    for frame in ((addr, data, 2), (addr, data[:-1], 0), (addr, corrupt, 0)):
+      self.stamp += 10_000_000
+      self.assertFalse(ci.update([(self.stamp, [frame])]).steerFaultPermanent)
+    self.assertEqual(self.tick(ci, 4), (False, False))
+
+
 class TestTiguanButtonEnable(unittest.TestCase):
   def test_set_and_resume_engage_on_release(self):
     state = CarInterface(gateway_cp()).CS

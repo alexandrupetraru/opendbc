@@ -8,14 +8,16 @@ collision avoidance.
 from opendbc.can import CANDefine
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.ecu_addrs import get_ecu_addrs
 from opendbc.car.interfaces import CarControllerBase, CarStateBase
 from opendbc.car.volkswagen.tiguan_acc import FactoryAcc, TiguanParser
 from opendbc.car.volkswagen.values import (
   CAR, CarControllerParams, DBC, NetworkLocation, TransmissionType,
-  VolkswagenFlags, VolkswagenSafetyFlags,
+  VOLKSWAGEN_RX_OFFSET, VolkswagenFlags, VolkswagenSafetyFlags,
 )
 
 DISPLAY_TIMEOUT_MS = 500  # ACC_19
+RADAR_ADDR = 0x757
 
 PROFILE_SIGNATURES = {
   0x86: 8,
@@ -129,6 +131,26 @@ def apply_manual_profile(cp, harness, alpha_long, radar=False):
     return True
 
   return False
+
+
+def car_answers(can_recv, can_send, attempts=20):
+  """Does the car hear us? Asks its radar "are you there" every 0.1 s until it answers.
+
+  openpilot replaces the messages of the car's own ACC. A car that cannot read ours switches ACC, Front Assist and
+  start-stop off until the next ignition cycle. In the recorded drives the radar answered the first request at all 54
+  starts without this fault, and never at the 6 with it.
+  """
+  request, answer = (RADAR_ADDR, None, 0), (RADAR_ADDR + VOLKSWAGEN_RX_OFFSET, None, 0)
+  return any(get_ecu_addrs(can_recv, can_send, {request}, {answer}, timeout=0.1) for _ in range(attempts))
+
+
+def stay_passive(cp):
+  """Leave the car to its own ACC and Lane Assist. The rest of the profile stays, openpilot deletes the settings of
+  features that a car does not have."""
+  cp.dashcamOnly = True
+  cp.passive = True
+  cp.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
+  cp.flags |= int(VolkswagenFlags.NO_ANSWER)
 
 
 class PassiveController(CarControllerBase):

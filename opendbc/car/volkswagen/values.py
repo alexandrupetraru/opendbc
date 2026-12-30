@@ -236,6 +236,7 @@ class VolkswagenFlags(IntFlag):
   ALT_GEAR = 32
   STOCK_KLR_PRESENT = 64
   HAS_BSM = 256  # blind spot monitoring
+  NO_ANSWER = 2048  # the car did not answer at the start, openpilot stays passive
 
   # Static flags
   PQ = 2

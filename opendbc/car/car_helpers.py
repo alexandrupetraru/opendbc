@@ -152,7 +152,7 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
             is_release: bool, cached_params: CarParamsT | None = None, *, tiguan_rx_harness=0, tiguan_platform=0, tiguan_radar=False):
   candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
 
-  from opendbc.car.volkswagen.tiguan import apply_manual_profile, profile_supported
+  from opendbc.car.volkswagen.tiguan import apply_manual_profile, car_answers, profile_supported, stay_passive
   harness = tiguan_rx_harness if tiguan_rx_harness in (1, 2) else 0
   manual_tiguan = tiguan_platform == 1
   legacy_manual = candidate is None and harness != 0 and not manual_tiguan
@@ -180,7 +180,11 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
     apply_manual_profile(CP, harness, alpha_long_allowed, tiguan_radar)
     carlog.warning("Tiguan manual profile: %s harness; active longitudinal=%s; radar=%s.",
                    "gateway" if harness == 2 else "camera", CP.openpilotLongitudinalControl, not CP.radarUnavailable)
+    if harness == 2 and not car_answers(can_recv, can_send):
+      stay_passive(CP)
+      carlog.error("The Tiguan does not answer, so it would reject our messages too. Staying passive.")
   elif manual_tiguan and harness in (1, 2):
+    CP.alphaLongitudinalAvailable = harness == 2  # selfdrived deletes the setting of a car without it
     carlog.warning("Tiguan manual profile requested but CAN layout did not validate; staying passive.")
   CP.carVin = vin
   CP.carFw = car_fw

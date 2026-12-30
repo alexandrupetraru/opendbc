@@ -139,6 +139,27 @@ class TestTiguanChime(unittest.TestCase):
             if addr == 0x300 and tick == 0 and value == "fcw":
               self.assertEqual(decode(MODEL, data, "ACC_19")["ACC_Akustischer_Fahrerhinweis"], 3)
 
+  def test_bend_warning_has_text_and_gong(self):
+    # Also for a driver on the accelerator, when openpilot longitudinal is overridden
+    self.cc.hudControl.audibleAlert, self.cc.hudControl.visualAlert = "promptRepeat", "steerRequired"
+    self.cc.longActive, self.cc.cruiseControl.override, self.cs.out.gasPressed = False, True, True
+    cases = {"warning": (None, None, None, 1), "without text": (self.cc.hudControl, "visualAlert", "none", 0), "not steering": (self.cc, "latActive", False, 0),
+             "AEB": (self.cs.out, "stockAeb", True, 0), "FCW": (self.cs.out, "stockFcw", True, 0), "bad CAN": (self.cs.out, "canValid", False, 0)}
+    for name, (obj, field, value, gong) in cases.items():
+      with self.subTest(name):
+        original = getattr(obj, field) if obj is not None else None
+        if obj is not None:
+          setattr(obj, field, value)
+        ctl, seen = self.controller(), []
+        for tick in range(50):
+          _, frames = ctl.update(self.cc.as_reader(), self.cs, tick * 10_000_000)
+          seen += [decode(MODEL, data, "LDW_02") for addr, data, _ in frames if addr == 0x397]
+        self.assertEqual(len(seen), 5)
+        self.assertEqual({f["LDW_Gong"] for f in seen}, {gong})
+        self.assertEqual({f["LDW_Texte"] for f in seen}, {0 if name == "without text" else 8})
+        if obj is not None:
+          setattr(obj, field, original)
+
   def test_no_other_profile_or_tone(self):
     for key, value in (("openpilotLongitudinalControl", False), ("passive", True), ("dashcamOnly", True),
                        ("networkLocation", "fwdCamera"), ("carFingerprint", CAR.VOLKSWAGEN_ID4_MK2)):

@@ -214,6 +214,9 @@ class CarController(CarControllerBase):
                                              or c.stockFcw or c.stockAeb or c.accFaulted or c.carNotReady or c.cruiseState.nonAdaptive
                                              or CC.driverMonitoringEscalation or CC.cruiseControl.override))
         self.last_tiguan_prompt = self.frame  # consume suppressed requests too
+      elif self.tiguan_chime and hud_control.audibleAlert == structs.CarControl.HUDControl.AudibleAlert.promptRepeat:
+        # Take over request for a bend, with the text above. It is meant for a driver on the accelerator as well.
+        options["sound_alert"] = (hud_alert != 0 and CC.latActive and CS.out.canValid and not (CS.out.stockFcw or CS.out.stockAeb))
       can_sends.append(self.CCS.create_lka_hud_control(self.packer_pt, self.CAN.pt, CS.ldw_stock_values, CC.latActive,
                                                        CS.out.steeringPressed, hud_alert, hud_control, **options))
 
